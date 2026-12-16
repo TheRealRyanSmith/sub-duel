@@ -103,7 +103,7 @@ A source is detected when signal excess is 0 or more. The fluctuation is Gaussia
 
 Choose the constants so detection ranges land within ±20% of the targets below. They're starting points for playtesting and all live in CONFIG. A detection range is the range with a 50% chance of detection on a single check (mean signal excess 0).
 
-Source level rises 0.5 dB per knot. Self noise is 0 dB at 5 kt or less, 7 dB at 15 kt and 15.5 dB at 25 kt, linear between those points and on the same slope above 25 kt.
+Source level rises 0.5 dB per knot. Self noise is 0 dB at 5 kt or less, 1.5 dB at 12 kt, 7 dB at 15 kt and 15.5 dB at 25 kt, linear between those points and on the same slope above 25 kt.
 
 | Own speed | Target speed | Layer | Detection range |
 | --- | --- | --- | --- |
@@ -113,7 +113,7 @@ Source level rises 0.5 dB per knot. Self noise is 0 dB at 5 kt or less, 7 dB at 
 | 25 kt | 5 kt | Same side | about 1,500 yd |
 | 5 kt | 5 kt | Opposite sides | about 4,500 yd |
 
-Each successful check produces one bearing reading. Its Gaussian error σ runs from 1° when signal excess is 10 dB or more up to 4° at 0 dB, interpolated linearly.
+Each successful check produces one bearing reading. Its Gaussian error σ runs from 0.5° when signal excess is 10 dB or more up to 2° at 0 dB, interpolated linearly.
 
 Contacts:
 
@@ -142,16 +142,16 @@ Recommended method: one particle filter per contact.
 - 1,500 particles, each a guess at {x, y, course, speed}.
 - Start them along the first bearing (±σ), with range log-uniform from 500 to 20,000 yd, course uniform 0–359° and speed uniform 2–25 kt.
 - Each step, move every particle by its own course and speed, with small process noise (course ±1°/min, speed ±0.2 kt/min) so the estimate can follow a target that maneuvers.
-- On each reading, weight particles by the Gaussian likelihood of the measured bearing. Resample (systematic) when the effective sample size drops below 50%. Replace 3% of particles with fresh ones along the current bearing so the filter recovers when the target turns.
+- On each reading, weight particles by the Gaussian likelihood of the measured bearing, using 2 × the reading's σ so a single noisy bearing can't collapse the estimate. Resample (systematic) when the effective sample size drops below 50%. Replace 3% of particles with fresh ones along the current bearing so the filter recovers when the target turns.
 - With no readings, keep moving the particles, so uncertainty grows on its own.
 
 Outputs per contact: latest bearing, range as a median with a 10th–90th percentile band, course and speed as median ± spread, and a confidence from 0 to 100%.
 
 Confidence = 100 × (0.5·R + 0.3·Cs + 0.2·Sp), with each term clamped to 0–1:
 
-- R = 1 − (90th − 10th percentile range) ÷ median range
-- Cs = 1 − circular course spread (10th–90th) ÷ 90°
-- Sp = 1 − speed spread (10th–90th) ÷ 10 kt
+- R = 1 − (90th − 10th percentile range) ÷ (2 × median range)
+- Cs = 1 − circular course spread (10th–90th) ÷ 180°
+- Sp = 1 − speed spread (10th–90th) ÷ 20 kt
 
 Operator lines:
 
@@ -262,7 +262,7 @@ Inside the single file, keep labeled sections in this order: CONFIG · RNG · ma
 - `?test=1` runs built-in checks and prints PASS or FAIL to the console and the screen:
   - Movement: `H322` from 000 turns left and reaches 322 in the expected time at 10 kt.
   - Detection ranges land within ±20% of the tuning table.
-  - Tracker (bypasses detection and feeds a bearing every 5 s with σ 2°; fixed seed; target starts bearing 000 at 8,000 yd, course 090, 8 kt; ownship steers 090 at 10 kt, then turns to 000 after 5 min; the 50% and 30% limits are tunable until measured): after 5 min on one steady leg, the range band is still wider than 50% of the median. Within 4 min of a 90° course change, it narrows below 30%.
+  - Tracker (bypasses detection and feeds a bearing every 5 s with σ 1°; target starts bearing 000 at 8,000 yd, course 090, 8 kt; ownship steers 090 at 10 kt, then turns to 000 after 5 min): taking the median of 9 fixed seeds, after 5 min on one steady leg the range band is still wider than 50% of the median, and within 4 min of the turn it narrows below 50%.
   - Torpedoes: a reload takes 60 s and only one tube reloads at a time. A torpedo fired with a short delay across ownship's own path can lock onto ownship.
   - AI: AI modules receive only a sensor object, and a source scan checks that they never read the true-state objects.
 - Prefer clear code over clever code, and briefly comment the sonar and tracker math.

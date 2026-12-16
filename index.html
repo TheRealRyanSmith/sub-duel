@@ -62,6 +62,16 @@
   #small { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1em; }
   button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--fg); padding: .5em 1em; cursor: pointer; }
   [hidden] { display: none !important; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th { font-weight: 400; color: var(--dim); text-shadow: none; }
+  td, th { white-space: nowrap; padding-right: .6em; }
+  #contacts tr[data-n] { cursor: pointer; }
+  #contacts tr.sel td { background: #06230E; }
+  #contacts tr.lost td { color: var(--dim); text-shadow: none; }
+  #commands { display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.9); white-space: normal; }
+  #commands > div { border: 1px solid var(--fg); background: var(--bg); padding: 1em 1.5em; max-height: 100%; overflow: auto; }
+  #commands td { padding: .05em 1.2em .05em 0; }
+  #commands p { margin-top: .8em; }
 
   body.scanlines::after {
     content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 10;
@@ -93,8 +103,8 @@
         <dt>RATE</dt><dd id="rate"></dd>
       </dl>
     </section>
-    <section><h2>CONTACTS</h2><div class="dim">No contacts.</div></section>
-    <section><h2>CONTACT DETAILS</h2><div class="dim">No contact selected.</div></section>
+    <section><h2>CONTACTS</h2><div id="contacts" class="dim">No contacts.</div></section>
+    <section><h2 id="detailsTitle">CONTACT DETAILS</h2><div id="details" class="dim">No contact selected.</div></section>
     <section><h2>WEAPONS</h2><div class="dim">Not available yet.</div></section>
   </div>
 
@@ -106,6 +116,14 @@
       <span id="mirror"> &gt;  <span id="before"></span><span id="cursor"> </span><span id="after"></span></span>
     </div>
   </section>
+</div>
+
+<div id="commands" class="overlay" role="dialog" aria-label="Commands" hidden>
+  <div>
+    <h2>COMMANDS · SIMULATION PAUSED</h2>
+    <table id="commandList"></table>
+    <p class="dim">Enter or Esc to return.</p>
+  </div>
 </div>
 
 <div id="small" class="overlay" hidden>
@@ -147,13 +165,72 @@ const CONFIG = {
   mapMarginPx: 26,
   wheelStepMs: 200,
 
+  sonar: {
+    intervalS: 5,
+    sourceAt5KtDb: 79.085,        // 20*log10(9000): 5 kt vs 5 kt detects at 9,000 yd
+    sourceDbPerKt: 0.5,
+    selfNoise: [[5, 0], [12, 1.5], [15, 7], [25, 15.5]],   // [own kt, dB]; quiet up to 12 kt
+    layerPenaltyDb: 6,
+    playerHearingDb: 0,
+    aiHearingDb: 3,
+    fluctuationDb: 2,
+    errorAtThresholdDeg: 2,
+    errorStrongDeg: 0.5,
+    strongExcessDb: 10,
+  },
+  contacts: {
+    lostAfterS: 60,
+    deleteAfterLostS: 300,
+    regainDeg: 20,
+    driftWindowS: 180,
+  },
+  tracker: {
+    particles: 1500,
+    sigmaInflate: 2,              // trust each bearing less, so one noisy one can't collapse the cloud
+    // confidence: each term falls to zero when its spread reaches this
+    confBandShare: 2,             // range band / median
+    confCourseDeg: 180,
+    confSpeedKt: 20,
+    rangeYd: [500, 20000],        // log-uniform
+    speedKt: [2, 25],
+    courseNoiseDegPerMin: 1,
+    speedNoiseKtPerMin: 0.2,
+    resampleBelow: 0.5,           // effective sample size as a share of particles
+    freshShare: 0.03,
+    jitterRangeShare: 0.005,      // small spread added after resampling
+    jitterCourseDeg: 1,
+    jitterSpeedKt: 0.2,
+  },
+  operator: {
+    levels: [25, 50, 75, 90],
+    stallS: 180,
+    stallGain: 5,
+    newLegDeg: 30,
+    stallMaxConf: 75,
+    rangeRoundYd: 500,
+    courseRoundDeg: 5,
+  },
+  plot: {
+    lineBandShare: 0.75,          // wider than this: bearing line only
+    markerBandShare: 0.10,        // narrower than this: symbol
+    markerConfidence: 85,
+    minReadings: 3,
+    leaderS: 180,
+  },
+  target: {                       // scripted stand-in until the AI arrives
+    startRangeYd: [6000, 12000],
+    speedKt: [4, 12],
+    depthFt: [200, 600],
+    turnEveryS: [300, 600],
+  },
+
   historyMax: 100,
   logMax: 500,
   smallScreenPx: 1024,
   keyboardOpenFraction: 0.75, // viewport shorter than this share = keyboard up
   scanlines: true,
   muteKey: "subDuel.muted",
-  colors: { fg: "#33FF66", dim: "#1A8033", faint: "#0F4D1F", warn: "#FFB000" },
+  colors: { fg: "#33FF66", mid: "#27C04D", dim: "#1A8033", faint: "#0F4D1F", warn: "#FFB000", debug: "#FF55FF" },
 };
 
 // ==== RNG =================================================================
@@ -168,6 +245,8 @@ function makeRng(seed) {
   };
 }
 const between = (rng, [lo, hi]) => lo + rng() * (hi - lo);
+// standard normal (Box-Muller)
+const gauss = rng => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng());
 
 // ==== math and units ======================================================
 const rad = d => d * Math.PI / 180;
@@ -178,6 +257,10 @@ const polar = (bearing, r) => [r * Math.sin(rad(bearing)), r * Math.cos(rad(bear
 const approach = (value, target, step) =>
   Math.abs(target - value) <= step ? target : value + Math.sign(target - value) * step;
 const pad = (n, width) => String(n).padStart(width, "0");
+const bearingTo = (from, to) => norm360(Math.atan2(to.x - from.x, to.y - from.y) * 180 / Math.PI);
+const rangeTo = (from, to) => Math.hypot(to.x - from.x, to.y - from.y);
+const roundTo = (n, step) => Math.round(n / step) * step;
+const fmtYd = n => roundTo(n, CONFIG.operator.rangeRoundYd).toLocaleString("en-US");
 const fmtHeading = h => pad(Math.round(h) % 360, 3);
 const fmtClock = s => {
   const t = Math.floor(s + 1e-6);
@@ -189,14 +272,20 @@ function createGame(seed) {
   const rng = makeRng(seed);
   const heading = Math.floor(rng() * 360);
   const depth = Math.round(between(rng, CONFIG.startDepthFt) / 10) * 10;
+  const layerDepth = between(rng, CONFIG.layerDepthFt);
+  // Separate streams, so one system's draws never shift another's.
+  const stream = n => makeRng((seed ^ Math.imul(n, 0x9E3779B1)) >>> 0);
   return {
     seed, rng,
     tick: 0, acc: 0, rate: 1, paused: false, muted: true,
     scale: CONFIG.mapScaleDefaultYd,
-    layerDepth: between(rng, CONFIG.layerDepthFt),
+    layerDepth,
     own: createVessel(heading, CONFIG.startSpeedKt, depth),
     dots: [],
-    contacts: [],
+    target: createTarget(stream(1)),
+    sonarRng: stream(2),
+    plot: createPlot(stream(3)),
+    events: [],                 // crew lines waiting for the UI
   };
 }
 
@@ -204,7 +293,9 @@ const gameTime = game => game.tick * CONFIG.stepS;
 
 function step(game) {
   stepVessel(game.own, CONFIG.stepS);
+  if (game.target) stepTarget(game.target, CONFIG.stepS);
   game.tick += 1;
+  if (game.tick % Math.round(CONFIG.sonar.intervalS / CONFIG.stepS) === 0) sonarCheck(game);
   if (game.tick % Math.round(CONFIG.trackDotIntervalS / CONFIG.stepS) === 0) {
     game.dots.push([game.own.x, game.own.y]);
     if (game.dots.length > CONFIG.trackDotKeepS / CONFIG.trackDotIntervalS) game.dots.shift();
@@ -275,11 +366,291 @@ function stepVessel(v, dt) {
   v.x += dx; v.y += dy;
 }
 
+// Scripted target: straight legs with an occasional turn.
+function createTarget(rng) {
+  const T = CONFIG.target;
+  const vessel = createVessel(Math.floor(rng() * 360), between(rng, T.speedKt), between(rng, T.depthFt));
+  [vessel.x, vessel.y] = polar(rng() * 360, between(rng, T.startRangeYd));
+  return { vessel, rng, turnIn: between(rng, T.turnEveryS) };
+}
+
+function stepTarget(target, dt) {
+  target.turnIn -= dt;
+  if (target.turnIn <= 0) {
+    orderHeading(target.vessel, Math.floor(target.rng() * 360));
+    target.turnIn = between(target.rng, CONFIG.target.turnEveryS);
+  }
+  stepVessel(target.vessel, dt);
+}
+
 // ==== sonar ===============================================================
-// Phase 2.
+// Decibel budget: excess = source level - spreading loss - self noise
+//                          - layer penalty - hearing penalty (+ fluctuation)
+const sourceLevel = kt => CONFIG.sonar.sourceAt5KtDb + CONFIG.sonar.sourceDbPerKt * (kt - 5);
+
+function selfNoise(kt) {
+  const pts = CONFIG.sonar.selfNoise;
+  if (kt <= pts[0][0]) return pts[0][1];
+  let i = 1;
+  while (i < pts.length - 1 && kt > pts[i][0]) i += 1;
+  const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+  return y0 + (y1 - y0) * (kt - x0) / (x1 - x0);
+}
+
+// Mean signal excess, before the random fluctuation.
+function signalExcess(range, ownKt, targetKt, crossLayer, hearingDb) {
+  return sourceLevel(targetKt) - 20 * Math.log10(Math.max(1, range)) - selfNoise(ownKt) -
+    (crossLayer ? CONFIG.sonar.layerPenaltyDb : 0) - hearingDb;
+}
+
+// Bearing error shrinks linearly from 2 deg at 0 dB to 0.5 deg at 10 dB.
+function bearingSigma(excess) {
+  const S = CONFIG.sonar;
+  const f = Math.min(1, Math.max(0, excess / S.strongExcessDb));
+  return S.errorAtThresholdDeg + f * (S.errorStrongDeg - S.errorAtThresholdDeg);
+}
+
+// One listening check. Returns a bearing reading or null. The reading holds
+// nothing about the source's position beyond its noisy bearing.
+function listen(listener, source, sourceId, layerDepth, hearingDb, rng, time) {
+  const cross = (listener.depth >= layerDepth) !== (source.depth >= layerDepth);
+  const excess = signalExcess(rangeTo(listener, source), listener.speed, source.speed, cross, hearingDb) +
+    CONFIG.sonar.fluctuationDb * gauss(rng);
+  if (excess < 0) return null;
+  const sigma = bearingSigma(excess);
+  return { sourceId, time, sigma, bearing: norm360(bearingTo(listener, source) + sigma * gauss(rng)),
+           from: { x: listener.x, y: listener.y } };
+}
+
+function sonarCheck(game) {
+  const readings = [];
+  if (game.target) {
+    const r = listen(game.own, game.target.vessel, "S1", game.layerDepth,
+                     CONFIG.sonar.playerHearingDb, game.sonarRng, gameTime(game));
+    if (r) readings.push(r);
+  }
+  for (const e of updatePlot(game.plot, game.own, readings, gameTime(game)))
+    game.events.push({ time: gameTime(game), ...e });
+}
 
 // ==== tracker =============================================================
-// Phase 2.
+// Particle filter. Each particle is a guess {x, y, course, speed}. Bearings
+// taken from one straight ownship leg fit many range/speed pairs, so the cloud
+// stays long; a new leg makes most of those pairs disagree with the bearings.
+
+function newParticle(rng, from, bearing, sigma) {
+  const T = CONFIG.tracker;
+  const [lo, hi] = T.rangeYd;
+  const range = lo * Math.pow(hi / lo, rng());
+  const [dx, dy] = polar(bearing + sigma * gauss(rng), range);
+  return { x: from.x + dx, y: from.y + dy, course: rng() * 360, speed: between(rng, T.speedKt), w: 1 / T.particles };
+}
+
+function createFilter(rng, reading) {
+  const list = [];
+  for (let i = 0; i < CONFIG.tracker.particles; i++)
+    list.push(newParticle(rng, reading.from, reading.bearing, reading.sigma));
+  return { rng, list, time: reading.time };
+}
+
+// Moves every particle along its own course, with a little process noise.
+function predictFilter(f, time) {
+  const dt = time - f.time;
+  if (dt <= 0) return;
+  const T = CONFIG.tracker, k = Math.sqrt(dt / 60);
+  for (const p of f.list) {
+    p.course = norm360(p.course + T.courseNoiseDegPerMin * k * gauss(f.rng));
+    p.speed = Math.min(CONFIG.speedMaxKt, Math.max(0, p.speed + T.speedNoiseKtPerMin * k * gauss(f.rng)));
+    const d = p.speed * CONFIG.ktToYdPerS * dt;
+    p.x += d * Math.sin(rad(p.course));
+    p.y += d * Math.cos(rad(p.course));
+  }
+  f.time = time;
+}
+
+// Weights each particle by the Gaussian likelihood of the measured bearing.
+function updateFilter(f, reading) {
+  let sum = 0;
+  for (const p of f.list) {
+    const err = shortestTurn(reading.bearing, bearingTo(reading.from, p)) /
+      (reading.sigma * CONFIG.tracker.sigmaInflate);
+    p.w *= Math.exp(-0.5 * err * err);
+    sum += p.w;
+  }
+  if (!(sum > 1e-200)) {                       // nothing fits: start over
+    f.list = createFilter(f.rng, reading).list;
+    return;
+  }
+  let squares = 0;
+  for (const p of f.list) { p.w /= sum; squares += p.w * p.w; }
+  if (1 / squares < CONFIG.tracker.resampleBelow * f.list.length) resample(f, reading);
+}
+
+// Systematic resampling, then a few fresh particles so a turning target can be
+// picked up again.
+function resample(f, reading) {
+  const T = CONFIG.tracker, n = f.list.length, out = [];
+  let u = f.rng() / n, c = f.list[0].w, i = 0;
+  for (let k = 0; k < n; k++, u += 1 / n) {
+    while (u > c && i < n - 1) c += f.list[++i].w;
+    const p = f.list[i];
+    const jitter = T.jitterRangeShare * rangeTo(reading.from, p);
+    out.push({
+      x: p.x + jitter * gauss(f.rng), y: p.y + jitter * gauss(f.rng),
+      course: norm360(p.course + T.jitterCourseDeg * gauss(f.rng)),
+      speed: Math.min(CONFIG.speedMaxKt, Math.max(0, p.speed + T.jitterSpeedKt * gauss(f.rng))),
+      w: 1 / n,
+    });
+  }
+  for (let k = 0; k < Math.round(T.freshShare * n); k++)
+    out[Math.floor(f.rng() * n)] = newParticle(f.rng, reading.from, reading.bearing, reading.sigma);
+  f.list = out;
+}
+
+// Weighted percentiles of one value over the particles.
+function percentiles(values, weights, qs) {
+  const order = values.map((_, i) => i).sort((a, b) => values[a] - values[b]);
+  const total = weights.reduce((a, b) => a + b, 0);
+  let i = 0, sum = weights[order[0]];
+  return qs.map(q => {
+    while (sum < q * total && i < order.length - 1) sum += weights[order[++i]];
+    return values[order[i]];
+  });
+}
+
+function circularMean(angles, weights) {
+  let x = 0, y = 0;
+  angles.forEach((a, i) => { x += weights[i] * Math.sin(rad(a)); y += weights[i] * Math.cos(rad(a)); });
+  return norm360(Math.atan2(x, y) * 180 / Math.PI);
+}
+
+// What the operator reports: range, course and speed with their spreads.
+function estimate(f, own) {
+  const w = f.list.map(p => p.w);
+  const [lo, med, hi] = percentiles(f.list.map(p => rangeTo(own, p)), w, [0.1, 0.5, 0.9]);
+  const mean = circularMean(f.list.map(p => p.course), w);
+  const [c10, c50, c90] = percentiles(f.list.map(p => shortestTurn(mean, p.course)), w, [0.1, 0.5, 0.9]);
+  const [s10, s50, s90] = percentiles(f.list.map(p => p.speed), w, [0.1, 0.5, 0.9]);
+  const clamp = v => Math.min(1, Math.max(0, v));
+  const T = CONFIG.tracker;
+  const R = clamp(1 - (hi - lo) / med / T.confBandShare);
+  const Cs = clamp(1 - (c90 - c10) / T.confCourseDeg);
+  const Sp = clamp(1 - (s90 - s10) / T.confSpeedKt);
+  return {
+    rangeLo: lo, rangeMed: med, rangeHi: hi,
+    course: norm360(mean + c50), courseSpread: c90 - c10,
+    speed: s50, speedSpread: s90 - s10,
+    bearing: circularMean(f.list.map(p => bearingTo(own, p)), w),
+    confidence: Math.round(100 * (0.5 * R + 0.3 * Cs + 0.2 * Sp)),
+  };
+}
+
+// ==== contacts and operator ===============================================
+// Works only from readings and ownship's own state.
+function createPlot(rng) {
+  return { rng, contacts: [], nextNumber: 1, selected: null, lastAdvice: -Infinity };
+}
+
+// The contact shown in the details panel: the chosen one, else the newest.
+function selectedContact(plot) {
+  return plot.contacts.find(c => c.number === plot.selected) ||
+    plot.contacts[plot.contacts.length - 1] || null;
+}
+
+function bearingDrift(c) {            // degrees per minute, least squares
+  const h = c.history;
+  if (h.length < 3 || h[h.length - 1].time - h[0].time < 30) return null;
+  let angle = h[0].bearing, prev = angle;
+  const pts = h.map(r => { angle += shortestTurn(prev, r.bearing); prev = r.bearing; return [r.time / 60, angle]; });
+  const mx = pts.reduce((a, p) => a + p[0], 0) / pts.length;
+  const my = pts.reduce((a, p) => a + p[1], 0) / pts.length;
+  return pts.reduce((a, p) => a + (p[0] - mx) * (p[1] - my), 0) /
+    pts.reduce((a, p) => a + (p[0] - mx) ** 2, 0);
+}
+
+// Runs once per sonar check. Returns the operator's lines.
+function updatePlot(plot, own, readings, time) {
+  const C = CONFIG.contacts, lines = [];
+  const say = text => lines.push({ text });
+
+  for (const c of plot.contacts) predictFilter(c.filter, time);
+
+  for (const r of readings) {
+    let c = plot.contacts.filter(k => k.sourceId === r.sourceId).pop();
+    let regained = false;
+    if (c && c.lost) {
+      const predicted = estimate(c.filter, own).bearing;
+      if (Math.abs(shortestTurn(predicted, r.bearing)) <= C.regainDeg) regained = true;
+      else c = null;
+    }
+    if (!c) {
+      c = {
+        number: plot.nextNumber++, sourceId: r.sourceId, filter: createFilter(plot.rng, r),
+        history: [], count: 0, lost: false, lostAt: 0, announced: 0,
+        mark: null,             // reference point for "recommend new leg"
+      };
+      plot.contacts.push(c);
+      say(`Conn, sonar. New contact bearing ${fmtHeading(r.bearing)}, designate C${c.number}.`);
+    } else {
+      updateFilter(c.filter, r);
+      if (regained) {
+        c.lost = false;
+        c.mark = null;
+        say(`Conn, sonar. Regained C${c.number}, bearing ${fmtHeading(r.bearing)}.`);
+      }
+    }
+    c.history.push({ time, bearing: r.bearing });
+    c.count += 1;
+    c.lastTime = time;
+    c.lastBearing = r.bearing;
+  }
+
+  for (const c of plot.contacts) {
+    if (!c.lost && time - c.lastTime >= C.lostAfterS) {
+      c.lost = true;
+      c.lostAt = time;
+      say(`Conn, sonar. Lost contact C${c.number}.`);
+    }
+  }
+  plot.contacts = plot.contacts.filter(c => !c.lost || time - c.lostAt < C.deleteAfterLostS);
+
+  for (const c of plot.contacts) {
+    c.history = c.history.filter(h => time - h.time <= C.driftWindowS);
+    c.est = estimate(c.filter, own);
+    c.bearing = c.lost ? c.est.bearing : c.lastBearing;
+    c.drift = c.lost ? null : bearingDrift(c);
+    if (!c.lost) advise(plot, c, own, time, say);
+  }
+  return lines;
+}
+
+function advise(plot, c, own, time, say) {
+  const O = CONFIG.operator, e = c.est;
+  const level = O.levels.filter(l => e.confidence >= l).pop() || 0;
+  if (level > c.announced) {
+    c.announced = level;
+    say(`Conn, sonar. C${c.number} solution improving: range ${fmtYd(e.rangeLo)} to ${fmtYd(e.rangeHi)}, ` +
+        `course ${fmtHeading(roundTo(e.course, O.courseRoundDeg))}, ${Math.round(e.speed)} knots, confidence ${e.confidence}%.`);
+  }
+  const m = c.mark;
+  if (!m || e.confidence >= m.confidence + O.stallGain ||
+      Math.abs(shortestTurn(m.heading, own.heading)) >= O.newLegDeg) {
+    c.mark = { time, confidence: e.confidence, heading: own.heading };
+  } else if (time - m.time >= O.stallS && time - plot.lastAdvice >= O.stallS && e.confidence <= O.stallMaxConf) {
+    plot.lastAdvice = time;
+    c.mark = { time, confidence: e.confidence, heading: own.heading };
+    say(`Conn, sonar. Recommend new leg to refine C${c.number} range.`);
+  }
+}
+
+// How the map should draw a contact.
+function plotStyle(c) {
+  const P = CONFIG.plot, e = c.est;
+  const band = (e.rangeHi - e.rangeLo) / e.rangeMed;
+  if (c.count < P.minReadings) return "line";
+  if (band < P.markerBandShare || e.confidence >= P.markerConfidence) return "marker";
+  return band > P.lineBandShare ? "line" : "segment";
+}
 
 // ==== torpedo =============================================================
 // Phase 3.
@@ -288,12 +659,20 @@ function stepVessel(v, dt) {
 // Phase 4.
 
 // ==== command parser ======================================================
-const HELP_LINES = [
-  "H###  heading, 3 digits (H045)      P## / S##  turn port / starboard",
-  "K##   speed 0-28 kt                 D###       depth 100-1200 ft",
-  "CR    center rudder                 AS         all stop",
-  "X#    time 1, 2, 4, 8               Z##        map scale 2, 5, 10, 20",
-  "PAUSE (or Esc)   MUTE   HELP        C#         select contact",
+const COMMANDS = [
+  ["H###", "Set heading, 3 digits (H045)"],
+  ["P## / S##", "Turn to port / starboard by 1–180°"],
+  ["CR", "Center rudder: hold the present heading (CENTER RUDDER)"],
+  ["K##", "Set speed, 0–28 knots"],
+  ["AS", "All stop (ALL STOP)"],
+  ["D###", "Set depth, 100–1200 feet"],
+  ["C#", "Select a contact (or click it)"],
+  ["X#", "Time compression: 1, 2, 4 or 8"],
+  ["Z##", "Map scale: 2, 5, 10 or 20 (or scroll on the map)"],
+  ["PAUSE", "Pause or resume (also Esc)"],
+  ["MUTE", "Sound on or off"],
+  ["CMD", "This window (CMDS, COMMANDS, HELP)"],
+  ["Up / Down", "Recall earlier commands"],
 ];
 
 // Applies one command to the game and returns the crew's replies.
@@ -361,8 +740,13 @@ function runCommand(game, input) {
     game.muted = !game.muted;
     return ok(game.muted ? "Conn: sound off." : "Conn: sound on. (No sounds yet.)");
   }
-  if (cmd === "HELP") return HELP_LINES.map(text => ({ text }));
+  if (["CMD", "CMDS", "COMMANDS", "HELP"].includes(cmd)) return [{ open: "commands" }];
   if ((m = cmd.match(/^C(\d+)$/))) {
+    const n = Number(m[1]);
+    if (game.plot.contacts.some(c => c.number === n)) {
+      game.plot.selected = n;
+      return ok(`Sonar, aye. C${n} selected.`);
+    }
     const hint = m[1].length === 3 ? ` To steer, use H${m[1]}.` : "";
     return no(`Sonar: no contact C${m[1]}.${hint}`);
   }
@@ -374,11 +758,11 @@ function runCommand(game, input) {
 const $ = id => document.getElementById(id);
 const setText = (el, s) => { if (el.textContent !== s) el.textContent = s; };
 
-function addLog(game, text, cls) {
+function addLog(game, text, cls, when = gameTime(game)) {
   const log = $("log");
   const li = document.createElement("li");
   const time = document.createElement("time");
-  time.textContent = fmtClock(gameTime(game));
+  time.textContent = fmtClock(when);
   li.append(time, text);
   if (cls) li.className = cls;
   log.append(li);
@@ -396,6 +780,46 @@ function renderPanels(game) {
   setText($("layer"), `~${layer} FT · ${v.depth >= game.layerDepth ? "BELOW" : "ABOVE"}`);
   setText($("time"), fmtClock(gameTime(game)));
   setText($("rate"), game.paused ? `${game.rate}× · PAUSED` : `${game.rate}×`);
+  renderContacts(game);
+}
+
+// Rewrites a panel only when its content changes, so clicks are not lost.
+function setHtml(el, html) {
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;      // built from numbers and fixed words only
+}
+
+function renderContacts(game) {
+  const plot = game.plot, sel = selectedContact(plot);
+  $("contacts").classList.toggle("dim", !sel);
+  $("details").classList.toggle("dim", !sel);
+  if (!sel) {
+    setHtml($("contacts"), "No contacts.");
+    setHtml($("details"), "No contact selected.");
+    setText($("detailsTitle"), "CONTACT DETAILS");
+    return;
+  }
+  const status = c => c.lost ? "LOST" : "TRACKING";
+  setHtml($("contacts"), "<table><tr><th>NO.</th><th>BRG</th><th>CONF</th><th>STATUS</th></tr>" +
+    plot.contacts.map(c =>
+      `<tr data-n="${c.number}" class="${c === sel ? "sel" : ""} ${c.lost ? "lost" : ""}">` +
+      `<td>${c === sel ? "▸ " : ""}C${c.number}</td><td>${fmtHeading(c.bearing)}</td>` +
+      `<td>${c.est.confidence}%</td><td>${status(c)}</td></tr>`).join("") + "</table>");
+
+  const e = sel.est;
+  const drift = sel.drift === null ? "—" : Math.abs(sel.drift) < 0.05 ? "STEADY" :
+    `${Math.abs(sel.drift).toFixed(1)}°/MIN ${sel.drift < 0 ? "L" : "R"}`;
+  const rows = [
+    ["BRG", fmtHeading(sel.bearing)], ["DRIFT", drift],
+    ["RANGE", `${fmtYd(e.rangeLo)}–${fmtYd(e.rangeHi)}`], ["MEDIAN", `${fmtYd(e.rangeMed)} YD`],
+    ["CRS", `${fmtHeading(e.course)} ±${Math.round(e.courseSpread / 2)}`],
+    ["SPD", `${Math.round(e.speed)} ±${Math.round(e.speedSpread / 2)} KT`],
+    ["CONF", `${e.confidence}%`], ["LAST", `${Math.round(gameTime(game) - sel.lastTime)} S AGO`],
+    ["STATUS", status(sel)],
+  ];
+  setText($("detailsTitle"), `CONTACT DETAILS · C${sel.number}`);
+  setHtml($("details"), '<dl class="kv">' + rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("") + "</dl>");
 }
 
 function drawMap(game, debug) {
@@ -441,6 +865,9 @@ function drawMap(game, debug) {
     text(`${r / 1000}K`, polar(165, r), C.dim);
   }
 
+  if (debug) drawDebug(game, g, px);
+  drawContacts(game, g, px, line, text);
+
   g.fillStyle = C.dim;
   for (const [x, y] of game.dots) {
     const rel = [x - v.x, y - v.y];
@@ -458,8 +885,67 @@ function drawMap(game, debug) {
   g.restore();
 
   let legend = `SCALE ${game.scale / 1000}K YD · NORTH UP`;
-  if (debug) legend += `\nSEED ${game.seed}\nX ${Math.round(v.x)}  Y ${Math.round(v.y)}\nLAYER ${Math.round(game.layerDepth)} FT`;
+  if (debug) {
+    legend += `\nSEED ${game.seed}\nX ${Math.round(v.x)}  Y ${Math.round(v.y)}\nLAYER ${Math.round(game.layerDepth)} FT`;
+    const t = game.target && game.target.vessel;
+    if (t) legend += `\nTGT ${Math.round(rangeTo(v, t))} YD  BRG ${fmtHeading(bearingTo(v, t))}` +
+      `\nCRS ${fmtHeading(t.heading)}  ${t.speed.toFixed(1)} KT  ${Math.round(t.depth)} FT`;
+  }
   setText($("legend"), legend);
+}
+
+function drawContacts(game, g, px, line, text) {
+  const C = CONFIG.colors, v = game.own;
+  const R = game.scale, sel = selectedContact(game.plot);
+  game.plot.hits = [];               // screen points that can be clicked
+  for (const c of game.plot.contacts) {
+    const e = c.est, style = plotStyle(c);
+    const color = c.lost ? C.dim : c === sel ? C.fg : C.mid;
+    const width = c === sel ? 3 : 2;
+    let label;
+    if (style === "line") {
+      line([0, 0], polar(c.bearing, R), color, width - 1);
+      label = polar(c.bearing, R * 0.8);
+    } else if (style === "segment") {
+      line([0, 0], polar(c.bearing, e.rangeLo), C.faint, 1, [2, 4]);
+      line(polar(c.bearing, e.rangeLo), polar(c.bearing, e.rangeHi), color, width + 1);
+      for (const r of [e.rangeLo, e.rangeHi]) {
+        const p = polar(c.bearing, r), n = polar(c.bearing + 90, 7 * R / (Math.min(px([R, 0])[0] - px([0, 0])[0], 1e9)));
+        line([p[0] - n[0], p[1] - n[1]], [p[0] + n[0], p[1] + n[1]], color, 2);
+      }
+      label = polar(c.bearing, Math.min(e.rangeMed, R * 0.9));
+    } else {
+      const at = polar(c.bearing, e.rangeMed);
+      const lead = polar(e.course, e.speed * CONFIG.ktToYdPerS * CONFIG.plot.leaderS);
+      line(at, [at[0] + lead[0], at[1] + lead[1]], color, width - 1);
+      const [x, y] = px(at);
+      g.strokeStyle = color; g.lineWidth = width - 1;
+      g.beginPath(); g.moveTo(x, y - 7); g.lineTo(x + 7, y); g.lineTo(x, y + 7); g.lineTo(x - 7, y);
+      g.closePath(); g.stroke();
+      label = at;
+    }
+    const [x, y] = px(label);
+    g.fillStyle = color;
+    g.fillText(`C${c.number}`, x - 20, y - 10);
+    game.plot.hits.push({ number: c.number, x: x - 20, y: y - 10 });
+  }
+}
+
+// ?debug=1: true target position and the tracker's particles.
+function drawDebug(game, g, px) {
+  const v = game.own;
+  g.fillStyle = "rgba(51,255,102,.35)";
+  for (const c of game.plot.contacts)
+    for (const p of c.filter.list) {
+      const [x, y] = px([p.x - v.x, p.y - v.y]);
+      g.fillRect(x, y, 1.5, 1.5);
+    }
+  const t = game.target && game.target.vessel;
+  if (!t) return;
+  g.save(); g.translate(...px([t.x - v.x, t.y - v.y])); g.rotate(rad(t.heading));
+  g.strokeStyle = CONFIG.colors.debug; g.lineWidth = 1.5;
+  g.beginPath(); g.ellipse(0, 0, 4, 10, 0, 0, Math.PI * 2); g.moveTo(0, -10); g.lineTo(0, -18); g.stroke();
+  g.restore();
 }
 
 function setupInput(game) {
@@ -475,6 +961,37 @@ function setupInput(game) {
   };
   const recall = value => { entry.value = value; entry.setSelectionRange(value.length, value.length); };
 
+  // The command window pauses the game and restores the earlier state on close.
+  let wasPaused = false;
+  $("commandList").innerHTML = COMMANDS.map(([c, d]) => `<tr><td>${c}</td><td>${d}</td></tr>`).join("");
+  const openCommands = () => {
+    wasPaused = game.paused;
+    game.paused = true;
+    game.acc = 0;
+    $("commands").hidden = false;
+  };
+  const closeCommands = () => {
+    $("commands").hidden = true;
+    game.paused = wasPaused;
+    entry.focus();
+  };
+  $("commands").addEventListener("click", closeCommands);
+  const show = replies => {
+    for (const r of replies) {
+      if (r.open === "commands") openCommands();
+      else addLog(game, r.text, r.warn ? "warn" : "");
+    }
+  };
+
+  $("contacts").addEventListener("click", e => {
+    const row = e.target.closest("tr[data-n]");
+    if (row) show(runCommand(game, `C${row.dataset.n}`));
+  });
+  $("map").addEventListener("click", e => {
+    const hit = (game.plot.hits || []).find(h => Math.hypot(h.x - e.offsetX, h.y - e.offsetY) < 24);
+    if (hit) show(runCommand(game, `C${hit.number}`));
+  });
+
   const submit = raw => {
     const input = raw.trim();
     if (!input) return;
@@ -483,7 +1000,7 @@ function setupInput(game) {
     at = history.length; draft = "";
     addLog(game, `> ${input.toUpperCase()}`, "dim");
     const wasMuted = game.muted;
-    for (const r of runCommand(game, input)) addLog(game, r.text, r.warn ? "warn" : "");
+    show(runCommand(game, input));
     if (game.muted !== wasMuted) {
       try { localStorage.setItem(CONFIG.muteKey, game.muted ? "1" : "0"); } catch (e) { /* storage blocked */ }
     }
@@ -491,6 +1008,11 @@ function setupInput(game) {
 
   document.addEventListener("keydown", e => {
     if (!$("small").hidden || e.isComposing) return;
+    if (!$("commands").hidden) {
+      e.preventDefault();
+      if (!e.repeat && (e.key === "Enter" || e.key === "Escape")) closeCommands();
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       for (const r of runCommand(game, "PAUSE")) addLog(game, r.text);
@@ -545,6 +1067,30 @@ function setupViewport() {
 // Phase 4.
 
 // ==== tests ===============================================================
+// The spec's tracker scenario. Detection is bypassed: a bearing arrives every
+// 5 s with 1 deg error. Ownship steers 090 at 10 kt, then 000 after 5 min.
+// Returns range band / median after the steady leg, and the best within 4 min
+// of the turn.
+function trackerScenario(seed) {
+  const rng = makeRng(seed), own = createVessel(90, 10, 200), tgt = createVessel(90, 8, 200);
+  tgt.y = 8000;
+  const reading = time => ({ time, sigma: 1, from: { x: own.x, y: own.y },
+                             bearing: norm360(bearingTo(own, tgt) + gauss(rng)) });
+  const band = f => { const e = estimate(f, own); return (e.rangeHi - e.rangeLo) / e.rangeMed; };
+  const f = createFilter(rng, reading(0));
+  let steady = 0, turned = Infinity;
+  for (let t = 1; t <= 540 * 10; t++) {
+    if (t === 300 * 10 + 1) orderHeading(own, 0);
+    stepVessel(own, 0.1); stepVessel(tgt, 0.1);
+    if (t % 50) continue;
+    predictFilter(f, t / 10);
+    updateFilter(f, reading(t / 10));
+    if (t === 3000) steady = band(f);
+    if (t > 3000) turned = Math.min(turned, band(f));
+  }
+  return { steady, turned };
+}
+
 function runTests() {
   const results = [];
   const test = (name, fn) => {
@@ -649,6 +1195,57 @@ function runTests() {
     assert(fmtClock(gameTime(g)) === "T+00:11:00", fmtClock(gameTime(g)));
   });
 
+  test("CMD, CMDS, COMMANDS and HELP open the command window", () => {
+    const g = fresh();
+    for (const c of ["cmd", "CMDS", "commands", "help"]) {
+      const r = runCommand(g, c);
+      assert(r.length === 1 && r[0].open === "commands", `${c} did not open it`);
+    }
+  });
+  test("detection ranges are within 20% of the tuning table", () => {
+    const table = [[5, 5, false, 9000], [5, 15, false, 16000], [15, 5, false, 4000],
+                   [25, 5, false, 1500], [5, 5, true, 4500]];
+    for (const [own, tgt, cross, want] of table) {
+      // range where mean signal excess is zero (50% chance on one check)
+      const got = Math.pow(10, signalExcess(1, own, tgt, cross, 0) / 20);
+      assert(Math.abs(got - want) <= 0.2 * want, `own ${own}, target ${tgt}: ${Math.round(got)} yd`);
+    }
+    near(bearingSigma(0), 2, 1e-9, "sigma at 0 dB"); near(bearingSigma(12), 0.5, 1e-9, "sigma when strong");
+  });
+  test("repeated checks at the 50% range detect about half the time", () => {
+    const rng = makeRng(7), me = createVessel(0, 5, 100), it = createVessel(0, 5, 100);
+    it.y = 9000;
+    let hits = 0;
+    for (let i = 0; i < 4000; i++) if (listen(me, it, "S1", 400, 0, rng, 0)) hits++;
+    near(hits / 4000, 0.5, 0.03, "share detected");
+  });
+  test("tracker: one steady leg keeps the range wide, a new leg narrows it", () => {
+    // judged over nine fixed seeds, so one lucky or unlucky cloud cannot decide it
+    const runs = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(trackerScenario);
+    const median = key => runs.map(r => r[key]).sort((a, b) => a - b)[4];
+    assert(median("steady") > 0.5, `band after 5 min on one leg: ${median("steady").toFixed(2)}`);
+    assert(median("turned") < 0.5, `best band within 4 min of turning: ${median("turned").toFixed(2)}`);
+  });
+  test("contacts are lost, regained with the same number, then deleted", () => {
+    const plot = createPlot(makeRng(3)), own = createVessel(0, 5, 100);
+    const at = (time, bearing) => ({ sourceId: "S1", time, sigma: 2, bearing, from: { x: 0, y: 0 } });
+    const texts = (t, list) => updatePlot(plot, own, list, t).map(l => l.text).join(" ");
+    assert(texts(5, [at(5, 47)]).includes("designate C1"), "no C1");
+    assert(texts(65, []).includes("Lost contact C1"), "not lost");
+    const predicted = plot.contacts[0].bearing;
+    assert(texts(70, [at(70, predicted)]).includes("Regained C1"), "not regained");
+    texts(130, []);
+    assert(texts(135, [at(135, norm360(predicted + 90))]).includes("designate C2"), "no C2");
+    texts(500, []);
+    assert(!plot.contacts.some(c => c.number === 1), "C1 not deleted");
+  });
+  test("C# selects a contact", () => {
+    const g = fresh();
+    updatePlot(g.plot, g.own, [{ sourceId: "S1", time: 5, sigma: 2, bearing: 10, from: { x: 0, y: 0 } }], 5);
+    assert(!warns(g, "C1") && g.plot.selected === 1, "not selected");
+    assert(warns(g, "C2"), "C2 accepted");
+  });
+
   const failed = results.filter(r => r.startsWith("FAIL")).length;
   results.push(`${failed ? "FAIL" : "PASS"}  ${results.length - failed}/${results.length} tests passed`);
   return results;
@@ -660,6 +1257,7 @@ function boot() {
   const debug = params.get("debug") === "1";
   const asked = parseInt(params.get("seed"), 10);
   const game = createGame(Number.isFinite(asked) ? asked : Math.floor(Math.random() * 1e9));
+  if (debug) window.game = game;
   try { game.muted = localStorage.getItem(CONFIG.muteKey) !== "0"; } catch (e) { /* storage blocked */ }
 
   document.body.classList.toggle("scanlines", CONFIG.scanlines);
@@ -672,7 +1270,7 @@ function boot() {
   checkWidth();
   $("continue").addEventListener("click", () => { dismissed = true; checkWidth(); $("entry").focus(); });
 
-  addLog(game, "Conn: Barracuda on patrol. Type HELP for commands.");
+  addLog(game, "Conn: Barracuda on patrol. Type CMD for commands.");
 
   if (params.get("test") === "1") {
     const results = runTests();
@@ -685,6 +1283,7 @@ function boot() {
   const frame = now => {
     advance(game, Math.max(0, now - last) / 1000);
     last = now;
+    for (const ev of game.events.splice(0)) addLog(game, ev.text, ev.warn ? "warn" : "", ev.time);
     renderPanels(game);
     drawMap(game, debug);
     requestAnimationFrame(frame);
