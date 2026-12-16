@@ -40,6 +40,7 @@
   #legend { position: absolute; right: .8em; top: .5em; color: var(--dim); text-shadow: none; text-align: right; white-space: pre; }
   canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
   #side { display: flex; flex-direction: column; gap: .6em; min-height: 0; overflow: hidden; }
+  #weaponsBox { display: flex; flex-direction: column; min-height: 0; }
   #bottom { grid-column: 1 / -1; }
   .kv { display: grid; grid-template-columns: repeat(2, max-content minmax(0, 1fr)); column-gap: .9em; }
   .kv dt, .dim { color: var(--dim); text-shadow: none; }
@@ -72,6 +73,14 @@
   #commands > div { border: 1px solid var(--fg); background: var(--bg); padding: 1em 1.5em; max-height: 100%; overflow: auto; }
   #commands td { padding: .05em 1.2em .05em 0; }
   #commands p { margin-top: .8em; }
+  #weapons { overflow: auto; min-height: 0; }
+  #weapons h2.sub { margin-top: .4em; border-top: 1px dashed var(--line); padding-top: .3em; }
+  #title, #end { display: flex; flex-direction: column; align-items: center; gap: .9em; white-space: normal; }
+  #title { justify-content: center; }
+  #title h1, #end h1 { font-size: 2em; font-weight: 400; letter-spacing: .25em; }
+  #title p { max-width: 36em; }
+  .prompt { white-space: pre; }
+  #truth { position: static; width: min(90vw, 70em); height: 56vh; border: 1px solid var(--line); }
 
   body.scanlines::after {
     content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 10;
@@ -105,7 +114,7 @@
     </section>
     <section><h2>CONTACTS</h2><div id="contacts" class="dim">No contacts.</div></section>
     <section><h2 id="detailsTitle">CONTACT DETAILS</h2><div id="details" class="dim">No contact selected.</div></section>
-    <section><h2>WEAPONS</h2><div class="dim">Not available yet.</div></section>
+    <section id="weaponsBox"><h2>WEAPONS</h2><div id="weapons"></div></section>
   </div>
 
   <section id="bottom">
@@ -116,6 +125,24 @@
       <span id="mirror"> &gt;  <span id="before"></span><span id="cursor"> </span><span id="after"></span></span>
     </div>
   </section>
+</div>
+
+<div id="title" class="overlay" hidden>
+  <h1>SUB DUEL</h1>
+  <p>You command the submarine Barracuda in open ocean. Another boat is out there, and all you can do is listen. Work out where it is from its bearings, change course to pin down its range, then sink it with a torpedo.</p>
+  <div class="dim">SEED <span id="seed"></span></div>
+  <div>Type START or press Enter. CMD lists the commands.</div>
+  <div class="prompt">&gt; <span data-echo></span>_</div>
+  <div class="warn" data-note></div>
+</div>
+
+<div id="end" class="overlay" hidden>
+  <h1 id="result"></h1>
+  <div id="summary"></div>
+  <canvas id="truth" aria-label="Truth map: both tracks and every torpedo path"></canvas>
+  <div class="dim">GREEN you · AMBER opponent · dashed lines are torpedoes</div>
+  <div class="prompt">Type NEW for a new round. &gt; <span data-echo></span>_</div>
+  <div class="warn" data-note></div>
 </div>
 
 <div id="commands" class="overlay" role="dialog" aria-label="Commands" hidden>
@@ -224,6 +251,30 @@ const CONFIG = {
     turnEveryS: [300, 600],
   },
 
+  torpedoStock: Infinity,       // reloads available beyond the loaded tubes
+  torpedo: {
+    tubes: 2,
+    reloadS: 60,
+    speedKt: 50,
+    maxRunYd: 12000,
+    enableS: [10, 420],
+    turnDegPerS: 15,
+    seekerHalfDeg: 25,
+    seekerRangeYd: 2000,
+    holdHalfDeg: 45,
+    holdRangeYd: 2500,
+    armYd: 200,
+    hitYd: 30,
+    pathEveryS: 1,
+  },
+  weaponSound: {                // fixed ranges; layer and noise are ignored
+    launch: { rangeYd: 12000, sigmaDeg: 3 },
+    quiet: { rangeYd: 1000, sigmaDeg: 5 },
+    ping: { rangeYd: 8000, sigmaDeg: 10 },
+    showForS: 15,
+  },
+  intercept: { minConfidence: 55, leadYd: 1500 },
+
   historyMax: 100,
   logMax: 500,
   smallScreenPx: 1024,
@@ -286,16 +337,45 @@ function createGame(seed) {
     sonarRng: stream(2),
     plot: createPlot(stream(3)),
     events: [],                 // crew lines waiting for the UI
+    screen: "play",             // "title", "play" or "end"
+    over: null,
+    confirmResign: false,
+    tubes: createTubes(),
+    stock: CONFIG.torpedoStock,
+    torpedoes: [],              // includes spent ones, for the truth map
+    fired: { own: 0, target: 0 },
+    weaponRng: stream(4),
+    tracks: { own: [[0, 0]], target: [] },
   };
 }
 
 const gameTime = game => game.tick * CONFIG.stepS;
 
+const vesselsOf = game => game.target ? { own: game.own, target: game.target.vessel } : { own: game.own };
+
+function recordTracks(game) {
+  for (const [key, v] of Object.entries(vesselsOf(game))) game.tracks[key].push([v.x, v.y]);
+}
+
+function endRound(game, result) {
+  game.over = { result, time: gameTime(game) };
+  game.screen = "end";
+  game.paused = false;
+  recordTracks(game);
+}
+
 function step(game) {
+  if (game.over) return;
   stepVessel(game.own, CONFIG.stepS);
   if (game.target) stepTarget(game.target, CONFIG.stepS);
   game.tick += 1;
-  if (game.tick % Math.round(CONFIG.sonar.intervalS / CONFIG.stepS) === 0) sonarCheck(game);
+  stepTubes(game, CONFIG.stepS);
+  stepTorpedoes(game, CONFIG.stepS);
+  if (game.over) return;
+  if (game.tick % Math.round(CONFIG.sonar.intervalS / CONFIG.stepS) === 0) {
+    sonarCheck(game);
+    recordTracks(game);
+  }
   if (game.tick % Math.round(CONFIG.trackDotIntervalS / CONFIG.stepS) === 0) {
     game.dots.push([game.own.x, game.own.y]);
     if (game.dots.length > CONFIG.trackDotKeepS / CONFIG.trackDotIntervalS) game.dots.shift();
@@ -304,10 +384,10 @@ function step(game) {
 
 // Turns real elapsed time into whole fixed steps. Returns the number run.
 function advance(game, realSeconds) {
-  if (game.paused) return 0;
+  if (game.paused || game.over) return 0;
   game.acc += Math.min(realSeconds, CONFIG.maxFrameS) * game.rate;
   let n = 0;
-  while (game.acc >= CONFIG.stepS - 1e-9) { step(game); game.acc -= CONFIG.stepS; n += 1; }
+  while (!game.over && game.acc >= CONFIG.stepS - 1e-9) { step(game); game.acc -= CONFIG.stepS; n += 1; }
   return n;
 }
 
@@ -431,6 +511,8 @@ function sonarCheck(game) {
   }
   for (const e of updatePlot(game.plot, game.own, readings, gameTime(game)))
     game.events.push({ time: gameTime(game), ...e });
+  for (const t of game.torpedoes)
+    if (!t.dead && t.owner !== "own") hearWeapon(game, t, t.on ? "ping" : "quiet");
 }
 
 // ==== tracker =============================================================
@@ -548,7 +630,7 @@ function estimate(f, own) {
 // ==== contacts and operator ===============================================
 // Works only from readings and ownship's own state.
 function createPlot(rng) {
-  return { rng, contacts: [], nextNumber: 1, selected: null, lastAdvice: -Infinity };
+  return { rng, contacts: [], nextNumber: 1, selected: null, lastAdvice: -Infinity, weapons: [], nextW: 1 };
 }
 
 // The contact shown in the details panel: the chosen one, else the newest.
@@ -643,6 +725,18 @@ function advise(plot, c, own, time, say) {
   }
 }
 
+// Heard torpedoes are W1, W2...; a line is logged on first contact and on change.
+function noteWeapon(plot, id, kind, bearing, time) {
+  let w = plot.weapons.find(k => k.id === id);
+  const changed = !w || w.kind !== kind;
+  if (!w) plot.weapons.push(w = { id, w: plot.nextW++ });
+  Object.assign(w, { kind, bearing, time });
+  if (!changed) return [];
+  const words = { launch: "Launch transient bearing", quiet: "Torpedo noise close aboard, bearing",
+                  ping: "Torpedo seeker active, bearing" };
+  return [{ text: `Conn, sonar. ${words[kind]} ${fmtHeading(bearing)}!`, warn: true }];
+}
+
 // How the map should draw a contact.
 function plotStyle(c) {
   const P = CONFIG.plot, e = c.est;
@@ -653,7 +747,134 @@ function plotStyle(c) {
 }
 
 // ==== torpedo =============================================================
-// Phase 3.
+const torpedoYdPerS = () => CONFIG.torpedo.speedKt * CONFIG.ktToYdPerS;
+
+function createTubes() {
+  return Array.from({ length: CONFIG.torpedo.tubes }, () => ({ state: "loaded", left: 0, preset: null, firedAt: 0 }));
+}
+
+// One tube reloads at a time, in the order they were fired.
+function startReload(game) {
+  if (game.stock <= 0 || game.tubes.some(t => t.state === "reloading")) return;
+  const next = game.tubes.filter(t => t.state === "empty").sort((a, b) => a.firedAt - b.firedAt)[0];
+  if (!next) return;
+  next.state = "reloading";
+  next.left = CONFIG.torpedo.reloadS;
+  game.stock -= 1;
+}
+
+function stepTubes(game, dt) {
+  game.tubes.forEach((tube, i) => {
+    if (tube.state !== "reloading") return;
+    tube.left -= dt;
+    if (tube.left > 1e-6) return;
+    tube.state = "loaded";
+    game.events.push({ time: gameTime(game), text: `Weapons: tube ${i + 1} reloaded.` });
+  });
+  startReload(game);
+}
+
+// Launches along the firer's present heading. Returns the torpedo.
+function launchTorpedo(game, owner, unit, preset) {
+  const v = vesselsOf(game)[owner];
+  const t = {
+    id: `T${game.torpedoes.length + 1}`, owner, unit,
+    x: v.x, y: v.y, heading: v.heading, setHeading: preset.heading, enableS: preset.enableS,
+    age: 0, run: 0, on: false, lock: null, dead: false, hit: null, path: [[v.x, v.y]],
+  };
+  game.torpedoes.push(t);
+  game.fired[owner] += 1;
+  if (owner === "own") t.w = game.plot.nextW++;
+  else hearWeapon(game, t, "launch");
+  return t;
+}
+
+function fireTube(game, index) {
+  const tube = game.tubes[index];
+  tube.state = "empty";
+  tube.firedAt = game.tick;
+  const t = launchTorpedo(game, "own", index + 1, tube.preset);
+  startReload(game);
+  return t;
+}
+
+const offNose = (t, v) => Math.abs(shortestTurn(t.heading, bearingTo(t, v)));
+
+// Moves one torpedo. Returns the key of the sub it hit, or null.
+function stepTorpedo(t, vessels, dt) {
+  const T = CONFIG.torpedo;
+  t.age += dt;
+  t.on = t.age >= t.enableS - 1e-6;
+  if (t.on) {
+    const held = vessels[t.lock];
+    if (held && !(rangeTo(t, held) <= T.holdRangeYd && offNose(t, held) <= T.holdHalfDeg)) t.lock = null;
+    if (!t.lock) {                       // nearest sub inside the search cone, firer included
+      const seen = Object.keys(vessels)
+        .filter(k => rangeTo(t, vessels[k]) <= T.seekerRangeYd && offNose(t, vessels[k]) <= T.seekerHalfDeg)
+        .sort((a, b) => rangeTo(t, vessels[a]) - rangeTo(t, vessels[b]));
+      t.lock = seen[0] || null;
+    }
+  }
+  const want = t.lock ? bearingTo(t, vessels[t.lock]) : t.setHeading;
+  const most = T.turnDegPerS * dt;
+  t.heading = norm360(t.heading + Math.max(-most, Math.min(most, shortestTurn(t.heading, want))));
+  if (t.lock) t.setHeading = t.heading;  // if lock is lost it carries straight on
+  const d = torpedoYdPerS() * dt;
+  const [dx, dy] = polar(t.heading, d);
+  t.x += dx; t.y += dy; t.run += d;
+  if (t.run >= T.armYd) {
+    const struck = Object.keys(vessels).find(k => rangeTo(t, vessels[k]) <= T.hitYd);
+    if (struck) return struck;
+  }
+  if (t.run >= T.maxRunYd) t.dead = true;
+  return null;
+}
+
+function stepTorpedoes(game, dt) {
+  const vessels = vesselsOf(game);
+  const keep = game.tick % Math.round(CONFIG.torpedo.pathEveryS / CONFIG.stepS) === 0;
+  for (const t of game.torpedoes) {
+    if (t.dead) continue;
+    const struck = stepTorpedo(t, vessels, dt);
+    if (keep || struck || t.dead) t.path.push([t.x, t.y]);
+    if (struck) {                        // first hit ends the round
+      t.dead = true;
+      t.hit = struck;
+      endRound(game, struck === "own" ? "LOSS" : "WIN");
+      return;
+    }
+    if (t.dead && t.owner === "own")
+      game.events.push({ time: gameTime(game), text: `Weapons: unit ${t.unit} end of run.` });
+  }
+}
+
+// What the player hears of somebody else's torpedo: a rough bearing only.
+function hearWeapon(game, t, kind) {
+  const S = CONFIG.weaponSound[kind];
+  if (rangeTo(game.own, t) > S.rangeYd) return;
+  const bearing = norm360(bearingTo(game.own, t) + S.sigmaDeg * gauss(game.weaponRng));
+  for (const e of noteWeapon(game.plot, t.id, kind, bearing, gameTime(game)))
+    game.events.push({ time: gameTime(game), ...e });
+}
+
+// Heading and seeker delay to meet the estimate. Uses the estimate only.
+function intercept(contact) {
+  const e = contact.est, speed = torpedoYdPerS();
+  const meet = range => {
+    const [px, py] = polar(contact.bearing, range);
+    const [vx, vy] = polar(e.course, e.speed * CONFIG.ktToYdPerS);
+    const a = vx * vx + vy * vy - speed * speed, b = 2 * (px * vx + py * vy), c = px * px + py * py;
+    const t = (-b - Math.sqrt(b * b - 4 * a * c)) / (2 * a);
+    const x = px + vx * t, y = py + vy * t;
+    return { heading: norm360(Math.atan2(x, y) * 180 / Math.PI), distance: Math.hypot(x, y) };
+  };
+  const [lo, hi] = CONFIG.torpedo.enableS;
+  const delay = (meet(e.rangeLo).distance - CONFIG.intercept.leadYd) / speed;
+  return {
+    heading: Math.round(meet(e.rangeMed).heading) % 360,
+    enableS: Math.round(Math.max(lo, Math.min(hi, delay))),
+  };
+}
 
 // ==== AI ==================================================================
 // Phase 4.
@@ -667,6 +888,11 @@ const COMMANDS = [
   ["AS", "All stop (ALL STOP)"],
   ["D###", "Set depth, 100–1200 feet"],
   ["C#", "Select a contact (or click it)"],
+  ["T# ### ###", "Set tube: torpedo heading, seeker delay 10–420 s"],
+  ["T#", "Load the suggested shot into a tube"],
+  ["F#", "Fire tube 1 or 2"],
+  ["RESIGN", "Give up the round (confirm with Y)"],
+  ["NEW", "New round, from the end screen"],
   ["X#", "Time compression: 1, 2, 4 or 8"],
   ["Z##", "Map scale: 2, 5, 10 or 20 (or scroll on the map)"],
   ["PAUSE", "Pause or resume (also Esc)"],
@@ -681,9 +907,60 @@ function runCommand(game, input) {
   const v = game.own;
   const ok = text => [{ text }];
   const no = text => [{ text, warn: true }];
+  const listing = ["CMD", "CMDS", "COMMANDS", "HELP"].includes(cmd);
+
+  if (game.screen === "title" && !listing && cmd !== "MUTE") {
+    if (cmd && cmd !== "START") return no("Type START or press Enter.");
+    game.screen = "play";
+    return ok("Conn: Barracuda on patrol. Type CMD for commands.");
+  }
+  if (game.screen === "end" && !listing && cmd !== "MUTE") {
+    return cmd === "NEW" ? [{ open: "new" }] : no("Type NEW to start a new round.");
+  }
   if (!cmd) return [];
+  if (game.confirmResign) {
+    game.confirmResign = false;
+    if (cmd === "Y") { endRound(game, "RESIGNED"); return ok("Conn: round resigned."); }
+    return [...ok("Conn: resign cancelled."), ...runCommand(game, input)];
+  }
 
   let m;
+  // tube commands keep their spaces, so they are read before spaces are dropped
+  const raw = input.trim().toUpperCase();
+  const setTube = (n, heading, enableS) => {
+    game.tubes[n - 1].preset = { heading, enableS };
+    return ok(`Weapons, aye. Tube ${n} set, ${fmtHeading(heading)}, enable ${enableS} seconds.`);
+  };
+  if ((m = cmd.match(/^T([12])$/))) {
+    const c = selectedContact(game.plot), need = CONFIG.intercept.minConfidence;
+    if (!c) return no("Weapons: no contact to aim at.");
+    if (c.est.confidence < need)
+      return no(`Weapons: no suggestion for C${c.number} until confidence reaches ${need}% (now ${c.est.confidence}%).`);
+    const aim = intercept(c);
+    return setTube(Number(m[1]), aim.heading, aim.enableS);
+  }
+  if (/^T\d/.test(cmd)) {
+    m = raw.match(/^T\s*([12])\s+(\d{3})\s+(\d{1,3})$/);
+    const [lo, hi] = CONFIG.torpedo.enableS;
+    if (!m) return no("Weapons: use tube, 3-digit heading, delay, with spaces: T1 045 30.");
+    if (Number(m[2]) > 359) return no("Weapons: torpedo heading must be 000–359.");
+    if (Number(m[3]) < lo || Number(m[3]) > hi) return no(`Weapons: enable delay must be ${lo}–${hi} seconds.`);
+    return setTube(Number(m[1]), Number(m[2]), Number(m[3]));
+  }
+  if ((m = cmd.match(/^F(\d*)$/))) {
+    const n = Number(m[1]), tube = game.tubes[n - 1];
+    if (!tube) return no("Weapons: fire F1 or F2.");
+    if (tube.state === "reloading") return no(`Weapons: tube ${n} is still reloading.`);
+    if (tube.state === "empty") return no(`Weapons: tube ${n} is empty.`);
+    if (!tube.preset) return no(`Weapons: tube ${n} has no preset. Set it first, as in T${n} 045 30.`);
+    fireTube(game, n - 1);
+    return ok(`Fire ${n}! … Weapons: unit ${n} running normally.`);
+  }
+  if (cmd === "RESIGN") {
+    game.confirmResign = true;
+    return no("Conn: resign this round? Type Y to confirm.");
+  }
+  if (cmd === "NEW") return no("Conn: NEW works from the end screen. Use RESIGN first.");
   if ((m = cmd.match(/^H(\d*)$/))) {
     if (m[1].length !== 3) return no("Helm: heading takes exactly 3 digits, as in H045.");
     const h = Number(m[1]);
@@ -740,7 +1017,7 @@ function runCommand(game, input) {
     game.muted = !game.muted;
     return ok(game.muted ? "Conn: sound off." : "Conn: sound on. (No sounds yet.)");
   }
-  if (["CMD", "CMDS", "COMMANDS", "HELP"].includes(cmd)) return [{ open: "commands" }];
+  if (listing) return [{ open: "commands" }];
   if ((m = cmd.match(/^C(\d+)$/))) {
     const n = Number(m[1]);
     if (game.plot.contacts.some(c => c.number === n)) {
@@ -750,7 +1027,6 @@ function runCommand(game, input) {
     const hint = m[1].length === 3 ? ` To steer, use H${m[1]}.` : "";
     return no(`Sonar: no contact C${m[1]}.${hint}`);
   }
-  if (/^(T\d|F\d|RESIGN$|NEW$)/.test(cmd)) return no("Weapons and round commands are not available yet.");
   return no(`Conn: unknown command "${input.trim()}". Type HELP.`);
 }
 
@@ -781,6 +1057,114 @@ function renderPanels(game) {
   setText($("time"), fmtClock(gameTime(game)));
   setText($("rate"), game.paused ? `${game.rate}× · PAUSED` : `${game.rate}×`);
   renderContacts(game);
+  renderWeapons(game);
+}
+
+function renderWeapons(game) {
+  const T = CONFIG.torpedo, clock = s => `${Math.floor(Math.ceil(s) / 60)}:${pad(Math.ceil(s) % 60, 2)}`;
+  const tubes = game.tubes.map((t, i) =>
+    `<tr><td>${i + 1}</td><td>${t.state === "reloading" ? `RELOADING ${clock(t.left)}` : t.state.toUpperCase()}</td>` +
+    `<td>${t.preset ? fmtHeading(t.preset.heading) : "—"}</td><td>${t.preset ? `${t.preset.enableS} S` : "—"}</td></tr>`);
+  const c = selectedContact(game.plot), need = CONFIG.intercept.minConfidence;
+  let advice = "";
+  if (c && c.est.confidence >= need) {
+    const aim = intercept(c);
+    advice = `<div>SUGGESTED C${c.number}: HDG ${fmtHeading(aim.heading)} · ENABLE ${aim.enableS} S</div>`;
+  } else if (c) advice = `<div class="dim">SUGGESTED C${c.number}: needs ${need}% confidence</div>`;
+  const heard = game.plot.weapons.filter(w => gameTime(game) - w.time <= CONFIG.weaponSound.showForS)
+    .map(w => `<tr class="warn"><td>W${w.w}</td><td colspan="3">HOSTILE · ${w.kind === "ping" ? "PINGING" : "RUNNING"} · BRG ${fmtHeading(w.bearing)}</td></tr>`);
+  const mine = game.torpedoes.filter(t => !t.dead && t.owner === "own").map(t =>
+    `<tr><td>W${t.w}</td><td>${t.on ? "ON" : `ON IN ${Math.ceil(t.enableS - t.age)} S`}</td>` +
+    `<td>${(Math.round((T.maxRunYd - t.run) / 100) * 100).toLocaleString("en-US")} YD</td><td>${t.lock ? "ACQUIRED" : "—"}</td></tr>`);
+  const water = [...heard, ...mine];
+  setHtml($("weapons"), "<table><tr><th>TUBE</th><th>STATUS</th><th>HDG</th><th>ENABLE</th></tr>" + tubes.join("") +
+    "</table>" + advice + '<h2 class="sub">TORPEDOES IN WATER</h2>' + (water.length
+      ? "<table><tr><th>NO.</th><th>SEEKER</th><th>RUN LEFT</th><th>LOCK</th></tr>" + water.join("") + "</table>"
+      : '<div class="dim">None.</div>'));
+}
+
+function drawTorpedoes(game, g, px, line, text, debug) {
+  const C = CONFIG.colors, T = CONFIG.torpedo, v = game.own;
+  const rel = ([x, y]) => [x - v.x, y - v.y];
+  for (const t of game.torpedoes) {
+    if (t.dead || (t.owner !== "own" && !debug)) continue;
+    const color = t.owner === "own" ? C.fg : C.debug;
+    const at = rel([t.x, t.y]), points = [...t.path, [t.x, t.y]].map(rel);
+    for (let i = 1; i < points.length; i++) line(points[i - 1], points[i], color, 1, [4, 3]);
+    if (t.on) {
+      const a = rad(t.heading - T.seekerHalfDeg - 90), b = rad(t.heading + T.seekerHalfDeg - 90);
+      const reach = Math.abs(px([T.seekerRangeYd, 0])[0] - px([0, 0])[0]);
+      g.beginPath(); g.moveTo(...px(at)); g.arc(...px(at), reach, a, b); g.closePath();
+      g.fillStyle = "rgba(51,255,102,.10)"; g.fill();
+      g.strokeStyle = C.dim; g.lineWidth = 1; g.stroke();
+    }
+    g.fillStyle = color; g.beginPath(); g.arc(...px(at), 3.5, 0, Math.PI * 2); g.fill();
+    if (t.w) text(`W${t.w}`, [at[0] + game.scale * .045, at[1] - game.scale * .03], color);
+  }
+  const flash = Math.floor(performance.now() / 300) % 2 === 0;
+  for (const w of game.plot.weapons) {
+    if (gameTime(game) - w.time > CONFIG.weaponSound.showForS) continue;
+    line([0, 0], polar(w.bearing, game.scale), C.warn, w.kind === "ping" && flash ? 3 : 1.5, [10, 5]);
+    text(`W${w.w}`, polar(w.bearing, game.scale * .88), C.warn);
+  }
+}
+
+// The end screen's map of what really happened.
+function drawTruth(game) {
+  const canvas = $("truth");
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const C = CONFIG.colors;
+  const paths = [["own", game.tracks.own, C.fg, []], ["target", game.tracks.target, C.warn, []],
+    ...game.torpedoes.map(t => [t.owner, t.path, t.owner === "own" ? C.fg : C.warn, [5, 4]])];
+  const all = paths.flatMap(p => p[1]);
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+  const midX = (Math.min(...xs) + Math.max(...xs)) / 2, midY = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const k = Math.min((w - 60) / Math.max(2000, Math.max(...xs) - Math.min(...xs)),
+                     (h - 60) / Math.max(2000, Math.max(...ys) - Math.min(...ys)));
+  const px = ([x, y]) => [w / 2 + (x - midX) * k, h / 2 - (y - midY) * k];
+  for (const [, points, color, dash] of paths) {
+    if (!points.length) continue;
+    g.strokeStyle = color; g.lineWidth = dash.length ? 1 : 2; g.setLineDash(dash);
+    g.beginPath(); points.forEach((p, i) => i ? g.lineTo(...px(p)) : g.moveTo(...px(p))); g.stroke();
+  }
+  g.setLineDash([]);
+  g.font = `14px ui-monospace, "SF Mono", Menlo, Consolas, monospace`;
+  for (const [key, label, color] of [["own", "YOU", C.fg], ["target", "OPPONENT", C.warn]]) {
+    const track = game.tracks[key];
+    if (!track.length) continue;
+    const [sx, sy] = px(track[0]), [ex, ey] = px(track[track.length - 1]);
+    g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 1.5;
+    g.beginPath(); g.arc(sx, sy, 4, 0, Math.PI * 2); g.stroke();
+    g.fillRect(ex - 3, ey - 3, 6, 6);
+    g.fillText(label, ex + 8, ey - 8);
+  }
+  for (const t of game.torpedoes) {
+    if (!t.hit) continue;
+    const [x, y] = px([t.x, t.y]);
+    g.strokeStyle = "#FFFFFF"; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(x - 9, y - 9); g.lineTo(x + 9, y + 9); g.moveTo(x - 9, y + 9); g.lineTo(x + 9, y - 9); g.stroke();
+  }
+  g.strokeStyle = C.dim; g.fillStyle = C.dim; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(16, h - 16); g.lineTo(16 + 1000 * k, h - 16); g.stroke();
+  g.fillText("1,000 YD · NORTH UP", 16, h - 24);
+}
+
+// Shows the title or end screen that matches the game.
+function renderScreens(game) {
+  $("title").hidden = game.screen !== "title";
+  setText($("seed"), String(game.seed));
+  const ended = game.screen === "end";
+  if (ended === !$("end").hidden) return;
+  $("end").hidden = !ended;
+  if (!ended) return;
+  const target = game.plot.contacts.find(c => c.sourceId === "S1");
+  setText($("result"), { WIN: `WIN · ${target ? `C${target.number}` : "CONTACT"} DESTROYED`,
+                         LOSS: "LOSS · OWNSHIP HIT", RESIGNED: "RESIGNED" }[game.over.result]);
+  setText($("summary"), `Game time ${fmtClock(game.over.time)} · Torpedoes fired: you ${game.fired.own}, opponent ${game.fired.target}`);
+  drawTruth(game);
 }
 
 // Rewrites a panel only when its content changes, so clicks are not lost.
@@ -867,6 +1251,7 @@ function drawMap(game, debug) {
 
   if (debug) drawDebug(game, g, px);
   drawContacts(game, g, px, line, text);
+  drawTorpedoes(game, g, px, line, text, debug);
 
   g.fillStyle = C.dim;
   for (const [x, y] of game.dots) {
@@ -953,7 +1338,9 @@ function setupInput(game) {
   const history = [];
   let at = 0, draft = "", lastWheel = 0;
 
+  const note = message => document.querySelectorAll("[data-note]").forEach(el => setText(el, message));
   const mirror = () => {
+    document.querySelectorAll("[data-echo]").forEach(el => setText(el, entry.value.toUpperCase()));
     const s = entry.value, i = entry.selectionStart ?? s.length;
     setText($("before"), s.slice(0, i).toUpperCase());
     setText($("cursor"), (s[i] || " ").toUpperCase());
@@ -976,10 +1363,20 @@ function setupInput(game) {
     entry.focus();
   };
   $("commands").addEventListener("click", closeCommands);
+  const newRound = () => {
+    Object.assign(game, createGame(Math.floor(Math.random() * 1e9)), { muted: game.muted });
+    $("log").textContent = "";
+    addLog(game, "Conn: Barracuda on patrol. Type CMD for commands.");
+  };
   const show = replies => {
+    note("");
     for (const r of replies) {
       if (r.open === "commands") openCommands();
-      else addLog(game, r.text, r.warn ? "warn" : "");
+      else if (r.open === "new") newRound();
+      else {
+        addLog(game, r.text, r.warn ? "warn" : "");
+        if (r.warn) note(r.text);
+      }
     }
   };
 
@@ -994,7 +1391,10 @@ function setupInput(game) {
 
   const submit = raw => {
     const input = raw.trim();
-    if (!input) return;
+    if (!input) {
+      if (game.screen === "title") show(runCommand(game, ""));
+      return;
+    }
     if (history[history.length - 1] !== input) history.push(input);
     if (history.length > CONFIG.historyMax) history.shift();
     at = history.length; draft = "";
@@ -1015,7 +1415,7 @@ function setupInput(game) {
     }
     if (e.key === "Escape") {
       e.preventDefault();
-      for (const r of runCommand(game, "PAUSE")) addLog(game, r.text);
+      if (game.screen === "play") show(runCommand(game, "PAUSE"));
     } else if (e.key === "Enter") {
       e.preventDefault();
       submit(entry.value); recall("");
@@ -1163,13 +1563,14 @@ function runTests() {
     const g = fresh();
     const before = JSON.stringify(g.own);
     for (const c of ["H22", "H0450", "H360", "P0", "S181", "K29", "K", "D99", "D1201", "D60",
-                     "X3", "Z7", "C1", "C322", "T1 045 30", "F1", "FIRE"])
+                     "X3", "Z7", "C1", "C322", "F1", "F3", "FIRE",
+                     "T1", "T104530", "T1 45 30", "T1 045 9", "T1 045 421", "T1 360 30", "T3 045 30", "NEW"])
       assert(warns(g, c), `${c} was accepted`);
     assert(JSON.stringify(g.own) === before && g.rate === 1, "state changed");
   });
   test("limits are accepted", () => {
     const g = fresh();
-    for (const c of ["H000", "H359", "P180", "S1", "K0", "K28", "D100", "D1200", "X8", "Z2", "Z20"])
+    for (const c of ["H000", "H359", "P180", "S1", "K0", "K28", "D100", "D1200", "X8", "Z2", "Z20", "T1 000 10", "t2 359 420"])
       assert(!warns(g, c), `${c} was rejected`);
   });
   test("8x runs eight times as many steps; pause runs none", () => {
@@ -1246,6 +1647,95 @@ function runTests() {
     assert(warns(g, "C2"), "C2 accepted");
   });
 
+  const duel = (heading = 0, speed = 10) => {
+    const g = fresh(heading, speed);
+    g.target = null;
+    return g;
+  };
+  const sitting = (g, x, y, course = 0, speed = 0) => {
+    g.target = { vessel: createVessel(course, speed, 400), rng: makeRng(1), turnIn: 1e9 };
+    g.target.vessel.x = x; g.target.vessel.y = y;
+  };
+
+  test("a reload takes 60 s and only one tube reloads at a time", () => {
+    const g = duel();
+    for (const c of ["T1 090 400", "T2 270 400", "F1", "F2"]) assert(!warns(g, c), `${c} rejected`);
+    const states = () => g.tubes.map(t => t.state).join();
+    assert(states() === "reloading,empty", states());
+    assert(warns(g, "F1") && warns(g, "F2"), "fired a tube that was not loaded");
+    run(g, 59.9); assert(states() === "reloading,empty", `at 59.9 s: ${states()}`);
+    run(g, 0.2);  assert(states() === "loaded,reloading", `at 60 s: ${states()}`);
+    run(g, 60);   assert(states() === "loaded,loaded", `at 120 s: ${states()}`);
+  });
+  test("a torpedo leaves along the heading, turns at 15 deg/s and runs 12,000 yd", () => {
+    const g = duel(0, 0);
+    runCommand(g, "T1 090 420"); runCommand(g, "F1");
+    const t = g.torpedoes[0];
+    run(g, 2); near(t.heading, 30, 0.01, "heading after 2 s");
+    run(g, 4); near(t.heading, 90, 0.01, "heading after 6 s");
+    run(g, 422); assert(t.dead, "still running");
+    near(t.run, 12000, 5, "distance run");
+  });
+  test("it cannot hit its firer at launch, and sinks a sub ahead of it", () => {
+    const g = duel(0, 0);
+    sitting(g, 0, 3000);
+    runCommand(g, "T1 000 10"); runCommand(g, "F1");
+    run(g, 5); assert(!g.over, "round ended at launch");
+    run(g, 120); assert(g.over && g.over.result === "WIN", "no hit");
+    assert(advance(g, 1) === 0, "sim kept running");
+  });
+  test("a torpedo can lock onto ownship when ownship crosses its path", () => {
+    const g = duel(90, 10);
+    runCommand(g, "T1 270 10"); runCommand(g, "F1");
+    run(g, 20);
+    const t = g.torpedoes[0];
+    g.own.x = t.x - 800; g.own.y = t.y + 100;       // ownship is now ahead of it
+    run(g, 0.1); assert(t.lock === "own", `lock ${t.lock}`);
+    run(g, 60); assert(g.over && g.over.result === "LOSS", "no hit");
+  });
+  test("the suggested shot sinks a crossing target when the estimate is right", () => {
+    for (const [brg, range, course, speed] of [[47, 7500, 190, 9], [300, 5000, 30, 12], [180, 8000, 270, 4]]) {
+      const g = duel(0, 5);
+      sitting(g, ...polar(brg, range), course, speed);
+      const aim = intercept({ bearing: brg, est: { rangeLo: range * 0.85, rangeMed: range, course, speed } });
+      runCommand(g, `T1 ${pad(aim.heading, 3)} ${aim.enableS}`); runCommand(g, "F1");
+      run(g, 430);
+      assert(g.over && g.over.result === "WIN", `missed at bearing ${brg}`);
+    }
+  });
+  test("T1 loads the suggestion only at 55% confidence", () => {
+    const g = duel();
+    updatePlot(g.plot, g.own, [{ sourceId: "S1", time: 5, sigma: 2, bearing: 10, from: { x: 0, y: 0 } }], 5);
+    const c = g.plot.contacts[0];
+    c.est.confidence = 54;
+    assert(warns(g, "T1") && !g.tubes[0].preset, "suggested too early");
+    c.est.confidence = 55;
+    assert(!warns(g, "T1") && g.tubes[0].preset.enableS >= 10, "not loaded");
+  });
+  test("other torpedoes are heard by range and logged once per change", () => {
+    const g = duel();
+    const t = { id: "E1", owner: "target", x: 0, y: 11000, on: false };
+    hearWeapon(g, t, "launch");
+    hearWeapon(g, t, "quiet");
+    assert(g.events.length === 1 && g.events[0].text.includes("Launch transient"), "launch");
+    t.y = 7000; hearWeapon(g, t, "ping"); hearWeapon(g, t, "ping");
+    t.y = 900; hearWeapon(g, t, "quiet");
+    assert(g.events.length === 3 && g.plot.weapons.length === 1 && g.plot.weapons[0].w === 1, "changes");
+  });
+  test("RESIGN asks for Y; START and NEW work on their screens", () => {
+    const g = duel();
+    runCommand(g, "RESIGN"); runCommand(g, "K12");
+    assert(!g.over && g.own.orderedSpeed === 12, "did not cancel");
+    runCommand(g, "RESIGN"); runCommand(g, "y");
+    assert(g.over.result === "RESIGNED" && g.screen === "end", "not resigned");
+    assert(warns(g, "K5"), "accepted an order after the end");
+    assert(runCommand(g, "new")[0].open === "new", "NEW");
+    const t = createGame(5);
+    t.screen = "title";
+    assert(warns(t, "K5") && t.screen === "title", "order accepted on the title screen");
+    runCommand(t, ""); assert(t.screen === "play", "Enter did not start");
+  });
+
   const failed = results.filter(r => r.startsWith("FAIL")).length;
   results.push(`${failed ? "FAIL" : "PASS"}  ${results.length - failed}/${results.length} tests passed`);
   return results;
@@ -1258,6 +1748,7 @@ function boot() {
   const asked = parseInt(params.get("seed"), 10);
   const game = createGame(Number.isFinite(asked) ? asked : Math.floor(Math.random() * 1e9));
   if (debug) window.game = game;
+  game.screen = "title";
   try { game.muted = localStorage.getItem(CONFIG.muteKey) !== "0"; } catch (e) { /* storage blocked */ }
 
   document.body.classList.toggle("scanlines", CONFIG.scanlines);
@@ -1270,7 +1761,7 @@ function boot() {
   checkWidth();
   $("continue").addEventListener("click", () => { dismissed = true; checkWidth(); $("entry").focus(); });
 
-  addLog(game, "Conn: Barracuda on patrol. Type CMD for commands.");
+  window.addEventListener("resize", () => { if (game.screen === "end") drawTruth(game); });
 
   if (params.get("test") === "1") {
     const results = runTests();
@@ -1286,10 +1777,12 @@ function boot() {
     for (const ev of game.events.splice(0)) addLog(game, ev.text, ev.warn ? "warn" : "", ev.time);
     renderPanels(game);
     drawMap(game, debug);
+    renderScreens(game);
     requestAnimationFrame(frame);
   };
   renderPanels(game);
   drawMap(game, debug);
+  renderScreens(game);
   requestAnimationFrame(frame);
 }
 boot();

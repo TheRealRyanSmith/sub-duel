@@ -230,7 +230,7 @@ Rules:
 - There's no safety against circling back: a seeker can lock onto any sub, including the one that fired it.
 - The first hit ends the round.
 
-Intercept helper: once the selected contact's confidence reaches 40%, the Weapons panel shows a SUGGESTED torpedo heading to meet the median estimate at 50 kt. It also suggests an enable delay that turns the seeker on about 1,500 yd before the predicted meeting point. The suggested delay is clamped to 10–420 s. The suggestion is only as good as the estimate.
+Intercept helper: once the selected contact's confidence reaches 55%, the Weapons panel shows a SUGGESTED torpedo heading to meet the median estimate at 50 kt. It also suggests an enable delay that turns the seeker on about 1,500 yd before the meeting point predicted for the near end (10th percentile) of the range band. `T1` or `T2` with no numbers loads the suggestion into that tube; firing still takes `F1` or `F2`. The suggested delay is clamped to 10–420 s. The suggestion is only as good as the estimate.
 
 Balance check: the torpedo makes 50 kt and a sub 28 kt. A target that hears the seeker early and runs straight away can make the torpedo run out of fuel, which is the intended counterplay.
 
@@ -291,7 +291,7 @@ Each phase ends with something playable (or viewable), then stops for review.
 
 **Phase 3: Torpedoes**
 
-- Tubes, presets, firing, reloads, seeker, lock-on, hits, self-acquisition, weapon sounds, the intercept helper, the end screen with the truth map, RESIGN and NEW. Still against the scripted target, which doesn't shoot or evade.
+- Title screen, tubes, presets, firing, reloads, seeker, lock-on, hits, self-acquisition, weapon sounds, the intercept helper, the end screen with the truth map, RESIGN and NEW. Still against the scripted target, which doesn't shoot or evade.
 - Done when: a player can find and sink the scripted target, and the `?test=1` torpedo checks pass.
 
 **Phase 4: AI opponent and sound**
