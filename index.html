@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Sub Duel</title>
+<style>
+  :root {
+    --bg: #000000;
+    --fg: #33FF66;
+    --dim: #1A8033;
+    --warn: #FFB000;
+    --line: #0F4D1F;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); }
+  body {
+    color: var(--fg);
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: max(12px, min(1vw, 1.55vh));
+    line-height: 1.35;
+    text-shadow: 0 0 4px rgba(51, 255, 102, .45);
+  }
+  #screen {
+    height: 100vh;
+    display: grid;
+    grid-template-columns: minmax(0, 6fr) minmax(0, 4fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    gap: .6em;
+    padding: .6em;
+  }
+  section { border: 1px solid var(--line); padding: .35em .7em .45em; min-width: 0; }
+  h2 {
+    font-size: .85em; font-weight: 400; letter-spacing: .18em;
+    color: var(--dim); text-shadow: none; margin-bottom: .15em;
+  }
+  #mapbox { position: relative; padding: 0; min-height: 0; overflow: hidden; }
+  #mapbox h2 { position: absolute; left: .8em; top: .5em; }
+  #legend { position: absolute; right: .8em; top: .5em; color: var(--dim); text-shadow: none; text-align: right; white-space: pre; }
+  canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+  #side { display: flex; flex-direction: column; gap: .6em; min-height: 0; overflow: hidden; }
+  #bottom { grid-column: 1 / -1; }
+  .kv { display: grid; grid-template-columns: repeat(2, max-content minmax(0, 1fr)); column-gap: .9em; }
+  .kv dt, .dim { color: var(--dim); text-shadow: none; }
+  .kv dd { white-space: nowrap; }
+  .warn { color: var(--warn); text-shadow: 0 0 4px rgba(255, 176, 0, .5); }
+
+  #log { height: calc(8 * 1.35em); overflow-y: auto; list-style: none; scrollbar-color: var(--line) var(--bg); }
+  #log li { white-space: pre-wrap; }
+  #log time { color: var(--dim); text-shadow: none; margin-right: 1em; }
+  body.kb-open #log { height: calc(3 * 1.35em); }
+
+  /* The real input is invisible; #mirror draws its text with a block cursor. */
+  #cmd { position: relative; border-top: 1px solid var(--line); margin-top: .35em; padding-top: .35em; overflow: hidden; }
+  #entry { position: absolute; inset: 0; width: 100%; opacity: 0; border: 0; font: inherit; font-size: max(16px, 1em); }
+  #mirror { display: block; pointer-events: none; white-space: pre; }
+  #cursor { display: inline-block; min-width: .6em; background: var(--fg); color: var(--bg); text-shadow: none; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { background: transparent; color: var(--fg); } }
+
+  .overlay { position: fixed; inset: 0; background: var(--bg); z-index: 5; padding: 2em; overflow: auto; white-space: pre-wrap; }
+  #small { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1em; }
+  button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--fg); padding: .5em 1em; cursor: pointer; }
+  [hidden] { display: none !important; }
+
+  body.scanlines::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 10;
+    background: repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0 2px, rgba(0,0,0,.28) 2px 3px);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #cursor { animation: none; }
+    body.scanlines::after { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="screen">
+  <section id="mapbox">
+    <canvas id="map" aria-label="Map"></canvas>
+    <h2>PLOT</h2>
+    <div id="legend"></div>
+  </section>
+
+  <div id="side">
+    <section>
+      <h2>OWNSHIP · <span id="name"></span></h2>
+      <dl class="kv">
+        <dt>HDG</dt><dd id="hdg"></dd>
+        <dt>SPD</dt><dd id="spd"></dd>
+        <dt>DEPTH</dt><dd id="depth"></dd>
+        <dt>LAYER</dt><dd id="layer"></dd>
+        <dt>TIME</dt><dd id="time"></dd>
+        <dt>RATE</dt><dd id="rate"></dd>
+      </dl>
+    </section>
+    <section><h2>CONTACTS</h2><div class="dim">No contacts.</div></section>
+    <section><h2>CONTACT DETAILS</h2><div class="dim">No contact selected.</div></section>
+    <section><h2>WEAPONS</h2><div class="dim">Not available yet.</div></section>
+  </div>
+
+  <section id="bottom">
+    <h2>LOG</h2>
+    <ul id="log" aria-live="polite"></ul>
+    <div id="cmd">
+      <input id="entry" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Command">
+      <span id="mirror"> &gt;  <span id="before"></span><span id="cursor"> </span><span id="after"></span></span>
+    </div>
+  </section>
+</div>
+
+<div id="small" class="overlay" hidden>
+  <div>Best on a larger screen.</div>
+  <button id="continue">Continue anyway</button>
+</div>
+<pre id="testout" class="overlay" hidden></pre>
+
+<script>
+"use strict";
+// ==== CONFIG ==============================================================
+const CONFIG = {
+  ownName: "BARRACUDA",
+  stepS: 0.1,                 // fixed simulation step, game seconds
+  maxFrameS: 0.25,            // longest real frame the sim will catch up on
+  rates: [1, 2, 4, 8],
+
+  ktToYdPerS: 0.5626,
+  speedMaxKt: 28,
+  speedChangeKtPerS: 0.4,
+  turnFastDegPerS: 3,         // at turnFastKt and above
+  turnSlowDegPerS: 1,         // at turnSlowKt and below
+  turnFastKt: 8,
+  turnSlowKt: 2,
+  depthMinFt: 100,
+  depthMaxFt: 1200,
+  depthChangeFtPerS: 4,
+
+  startSpeedKt: 5,
+  startDepthFt: [200, 600],
+  layerDepthFt: [300, 500],
+  layerRoundFt: 50,
+
+  trackDotIntervalS: 30,
+  trackDotKeepS: 600,
+
+  mapScalesYd: [2000, 5000, 10000, 20000],   // radius of the outer ring
+  mapScaleDefaultYd: 10000,
+  mapMarginPx: 26,
+  wheelStepMs: 200,
+
+  historyMax: 100,
+  logMax: 500,
+  smallScreenPx: 1024,
+  keyboardOpenFraction: 0.75, // viewport shorter than this share = keyboard up
+  scanlines: true,
+  muteKey: "subDuel.muted",
+  colors: { fg: "#33FF66", dim: "#1A8033", faint: "#0F4D1F", warn: "#FFB000" },
+};
+
+// ==== RNG =================================================================
+// mulberry32: small seeded generator, so ?seed= reproduces a round.
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const between = (rng, [lo, hi]) => lo + rng() * (hi - lo);
+
+// ==== math and units ======================================================
+const rad = d => d * Math.PI / 180;
+const norm360 = d => ((d % 360) + 360) % 360;
+// signed shortest turn from a to b; positive is right. Exactly 180 goes right.
+const shortestTurn = (a, b) => { const d = norm360(b - a); return d > 180 ? d - 360 : d; };
+const polar = (bearing, r) => [r * Math.sin(rad(bearing)), r * Math.cos(rad(bearing))];
+const approach = (value, target, step) =>
+  Math.abs(target - value) <= step ? target : value + Math.sign(target - value) * step;
+const pad = (n, width) => String(n).padStart(width, "0");
+const fmtHeading = h => pad(Math.round(h) % 360, 3);
+const fmtClock = s => {
+  const t = Math.floor(s + 1e-6);
+  return `T+${pad(Math.floor(t / 3600), 2)}:${pad(Math.floor(t / 60) % 60, 2)}:${pad(t % 60, 2)}`;
+};
+
+// ==== sim core (fixed step) ===============================================
+function createGame(seed) {
+  const rng = makeRng(seed);
+  const heading = Math.floor(rng() * 360);
+  const depth = Math.round(between(rng, CONFIG.startDepthFt) / 10) * 10;
+  return {
+    seed, rng,
+    tick: 0, acc: 0, rate: 1, paused: false, muted: true,
+    scale: CONFIG.mapScaleDefaultYd,
+    layerDepth: between(rng, CONFIG.layerDepthFt),
+    own: createVessel(heading, CONFIG.startSpeedKt, depth),
+    dots: [],
+    contacts: [],
+  };
+}
+
+const gameTime = game => game.tick * CONFIG.stepS;
+
+function step(game) {
+  stepVessel(game.own, CONFIG.stepS);
+  game.tick += 1;
+  if (game.tick % Math.round(CONFIG.trackDotIntervalS / CONFIG.stepS) === 0) {
+    game.dots.push([game.own.x, game.own.y]);
+    if (game.dots.length > CONFIG.trackDotKeepS / CONFIG.trackDotIntervalS) game.dots.shift();
+  }
+}
+
+// Turns real elapsed time into whole fixed steps. Returns the number run.
+function advance(game, realSeconds) {
+  if (game.paused) return 0;
+  game.acc += Math.min(realSeconds, CONFIG.maxFrameS) * game.rate;
+  let n = 0;
+  while (game.acc >= CONFIG.stepS - 1e-9) { step(game); game.acc -= CONFIG.stepS; n += 1; }
+  return n;
+}
+
+// ==== vessel ==============================================================
+function createVessel(heading, speed, depth) {
+  return {
+    x: 0, y: 0,
+    heading, orderedHeading: heading,
+    turnLeft: 0,               // degrees still to turn; negative is to port
+    speed, orderedSpeed: speed,
+    depth, orderedDepth: depth,
+  };
+}
+
+function turnRate(speedKt) {
+  const f = (speedKt - CONFIG.turnSlowKt) / (CONFIG.turnFastKt - CONFIG.turnSlowKt);
+  return CONFIG.turnSlowDegPerS +
+    Math.min(1, Math.max(0, f)) * (CONFIG.turnFastDegPerS - CONFIG.turnSlowDegPerS);
+}
+
+// H: the shorter way from the present heading.
+function orderHeading(v, heading) {
+  v.orderedHeading = norm360(heading);
+  v.turnLeft = shortestTurn(v.heading, v.orderedHeading);
+}
+
+// P and S: change the ordered heading, always turning the named way.
+function orderTurn(v, side, degrees) {
+  const dir = side === "P" ? -1 : 1;
+  v.orderedHeading = norm360(v.orderedHeading + dir * degrees);
+  let amount = norm360(dir * (v.orderedHeading - v.heading));
+  if (amount > 360 - 1e-6) amount = 0;
+  v.turnLeft = dir * amount;
+}
+
+function centerRudder(v) {
+  v.heading = v.orderedHeading = norm360(Math.round(v.heading));
+  v.turnLeft = 0;
+}
+
+function stepVessel(v, dt) {
+  v.speed = approach(v.speed, v.orderedSpeed, CONFIG.speedChangeKtPerS * dt);
+  v.depth = approach(v.depth, v.orderedDepth, CONFIG.depthChangeFtPerS * dt);
+  if (v.turnLeft !== 0) {
+    const max = turnRate(v.speed) * dt;
+    if (Math.abs(v.turnLeft) <= max + 1e-9) {
+      v.heading = v.orderedHeading;
+      v.turnLeft = 0;
+    } else {
+      const d = Math.sign(v.turnLeft) * max;
+      v.heading = norm360(v.heading + d);
+      v.turnLeft -= d;
+    }
+  }
+  const [dx, dy] = polar(v.heading, v.speed * CONFIG.ktToYdPerS * dt);
+  v.x += dx; v.y += dy;
+}
+
+// ==== sonar ===============================================================
+// Phase 2.
+
+// ==== tracker =============================================================
+// Phase 2.
+
+// ==== torpedo =============================================================
+// Phase 3.
+
+// ==== AI ==================================================================
+// Phase 4.
+
+// ==== command parser ======================================================
+const HELP_LINES = [
+  "H###  heading, 3 digits (H045)      P## / S##  turn port / starboard",
+  "K##   speed 0-28 kt                 D###       depth 100-1200 ft",
+  "CR    center rudder                 AS         all stop",
+  "X#    time 1, 2, 4, 8               Z##        map scale 2, 5, 10, 20",
+  "PAUSE (or Esc)   MUTE   HELP        C#         select contact",
+];
+
+// Applies one command to the game and returns the crew's replies.
+function runCommand(game, input) {
+  const cmd = input.toUpperCase().replace(/\s+/g, "");
+  const v = game.own;
+  const ok = text => [{ text }];
+  const no = text => [{ text, warn: true }];
+  if (!cmd) return [];
+
+  let m;
+  if ((m = cmd.match(/^H(\d*)$/))) {
+    if (m[1].length !== 3) return no("Helm: heading takes exactly 3 digits, as in H045.");
+    const h = Number(m[1]);
+    if (h > 359) return no("Helm: heading must be 000–359.");
+    orderHeading(v, h);
+    if (v.turnLeft === 0) return ok(`Helm, aye. Steady on ${m[1]}.`);
+    return ok(`Helm, aye. Coming ${v.turnLeft < 0 ? "left" : "right"} to ${m[1]}.`);
+  }
+  if ((m = cmd.match(/^([PS])(\d*)$/))) {
+    const n = Number(m[2]);
+    if (!m[2] || n < 1 || n > 180) return no("Helm: turn must be 1–180 degrees, as in P30.");
+    orderTurn(v, m[1], n);
+    return ok(`Helm, aye. ${m[1] === "P" ? "Left" : "Right"} ${n}, new course ${fmtHeading(v.orderedHeading)}.`);
+  }
+  if ((m = cmd.match(/^K(\d*)$/))) {
+    const n = Number(m[1]);
+    if (!m[1] || n > CONFIG.speedMaxKt) return no(`Helm: speed must be 0–${CONFIG.speedMaxKt} knots, as in K12.`);
+    v.orderedSpeed = n;
+    return ok(`Helm, aye. Making turns for ${n} knots.`);
+  }
+  if ((m = cmd.match(/^D(\d*)$/))) {
+    const n = Number(m[1]);
+    if (!/^\d{3,4}$/.test(m[1]) || n < CONFIG.depthMinFt || n > CONFIG.depthMaxFt)
+      return no(`Dive: depth must be ${CONFIG.depthMinFt}–${CONFIG.depthMaxFt} feet, as in D600.`);
+    v.orderedDepth = n;
+    return ok(`Dive, aye. Making my depth ${n} feet.`);
+  }
+  if (cmd === "CR" || cmd === "CENTERRUDDER") {
+    centerRudder(v);
+    return ok(`Helm, aye. Rudder amidships, steady on ${fmtHeading(v.heading)}.`);
+  }
+  if (cmd === "AS" || cmd === "ALLSTOP") {
+    v.orderedSpeed = 0;
+    return ok("Helm, aye. All stop.");
+  }
+  if ((m = cmd.match(/^X(\d*)$/))) {
+    const n = Number(m[1]);
+    if (!CONFIG.rates.includes(n)) return no("Conn: time compression must be 1, 2, 4 or 8.");
+    game.rate = n;
+    return ok(`Conn, aye. Time compression ${n}×.`);
+  }
+  if ((m = cmd.match(/^Z(\d*)$/))) {
+    const yd = Number(m[1]) * 1000;
+    if (!CONFIG.mapScalesYd.includes(yd)) return no("Conn: map scale must be 2, 5, 10 or 20.");
+    game.scale = yd;
+    return ok(`Conn, aye. Plot scale ${yd / 1000} thousand yards.`);
+  }
+  if (cmd === "PAUSE") {
+    game.paused = !game.paused;
+    game.acc = 0;
+    return ok(game.paused ? "Conn: simulation paused." : "Conn: simulation resumed.");
+  }
+  if (cmd === "MUTE") {
+    game.muted = !game.muted;
+    return ok(game.muted ? "Conn: sound off." : "Conn: sound on. (No sounds yet.)");
+  }
+  if (cmd === "HELP") return HELP_LINES.map(text => ({ text }));
+  if ((m = cmd.match(/^C(\d+)$/))) {
+    const hint = m[1].length === 3 ? ` To steer, use H${m[1]}.` : "";
+    return no(`Sonar: no contact C${m[1]}.${hint}`);
+  }
+  if (/^(T\d|F\d|RESIGN$|NEW$)/.test(cmd)) return no("Weapons and round commands are not available yet.");
+  return no(`Conn: unknown command "${input.trim()}". Type HELP.`);
+}
+
+// ==== UI rendering ========================================================
+const $ = id => document.getElementById(id);
+const setText = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+
+function addLog(game, text, cls) {
+  const log = $("log");
+  const li = document.createElement("li");
+  const time = document.createElement("time");
+  time.textContent = fmtClock(gameTime(game));
+  li.append(time, text);
+  if (cls) li.className = cls;
+  log.append(li);
+  while (log.children.length > CONFIG.logMax) log.firstChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+function renderPanels(game) {
+  const v = game.own;
+  const change = (now, ordered) => now === ordered ? now : `${now} → ${ordered}`;
+  setText($("hdg"), change(fmtHeading(v.heading), fmtHeading(v.orderedHeading)));
+  setText($("spd"), change(String(Math.round(v.speed)), String(v.orderedSpeed)) + " KT");
+  setText($("depth"), change(String(Math.round(v.depth)), String(Math.round(v.orderedDepth))) + " FT");
+  const layer = Math.round(game.layerDepth / CONFIG.layerRoundFt) * CONFIG.layerRoundFt;
+  setText($("layer"), `~${layer} FT · ${v.depth >= game.layerDepth ? "BELOW" : "ABOVE"}`);
+  setText($("time"), fmtClock(gameTime(game)));
+  setText($("rate"), game.paused ? `${game.rate}× · PAUSED` : `${game.rate}×`);
+}
+
+function drawMap(game, debug) {
+  const canvas = $("map");
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const C = CONFIG.colors, v = game.own;
+  const cx = w / 2, cy = h / 2;
+  const R = Math.max(10, Math.min(w, h) / 2 - CONFIG.mapMarginPx);
+  const k = R / game.scale;
+  const size = parseFloat(getComputedStyle(document.body).fontSize);
+  g.font = `${size}px ui-monospace, "SF Mono", Menlo, Consolas, monospace`;
+  g.textAlign = "center"; g.textBaseline = "middle";
+
+  // screen point from yards relative to ownship (north up)
+  const px = ([x, y]) => [cx + x * k, cy - y * k];
+  const line = (a, b, color, width = 1, dash = []) => {
+    g.strokeStyle = color; g.lineWidth = width; g.setLineDash(dash);
+    g.beginPath(); g.moveTo(...px(a)); g.lineTo(...px(b)); g.stroke(); g.setLineDash([]);
+  };
+  const text = (s, at, color) => {
+    const [x, y] = px(at), tw = g.measureText(s).width;
+    g.fillStyle = "#000"; g.fillRect(x - tw / 2 - 2, y - size / 2, tw + 4, size);
+    g.fillStyle = color; g.fillText(s, x, y);
+  };
+
+  for (let i = 1; i <= 4; i++) {
+    g.strokeStyle = i === 4 ? C.dim : C.faint; g.lineWidth = 1;
+    g.beginPath(); g.arc(cx, cy, R * i / 4, 0, Math.PI * 2); g.stroke();
+  }
+  for (let b = 0; b < 360; b += 30) {
+    line(polar(b, game.scale - 8 / k), polar(b, game.scale), C.dim);
+    text(b === 0 ? "N" : pad(b, 3), polar(b, game.scale + 14 / k), b === 0 ? C.fg : C.dim);
+  }
+  for (let i = 1; i <= 4; i++) {
+    const r = game.scale * i / 4;
+    text(`${r / 1000}K`, polar(165, r), C.dim);
+  }
+
+  g.fillStyle = C.dim;
+  for (const [x, y] of game.dots) {
+    const rel = [x - v.x, y - v.y];
+    if (Math.hypot(...rel) > game.scale) continue;
+    const [sx, sy] = px(rel);
+    g.fillRect(sx - 1.5, sy - 1.5, 3, 3);
+  }
+
+  if (v.turnLeft !== 0) line([0, 0], polar(v.orderedHeading, 46 / k), C.fg, 1, [3, 3]);
+
+  g.save(); g.translate(cx, cy); g.rotate(rad(v.heading));
+  g.fillStyle = "#000"; g.strokeStyle = C.fg; g.lineWidth = 1.5;
+  g.beginPath(); g.ellipse(0, 0, 4.5, 13, 0, 0, Math.PI * 2); g.fill(); g.stroke();
+  g.beginPath(); g.moveTo(0, -13); g.lineTo(0, -19); g.moveTo(-7, 9); g.lineTo(7, 9); g.stroke();
+  g.restore();
+
+  let legend = `SCALE ${game.scale / 1000}K YD · NORTH UP`;
+  if (debug) legend += `\nSEED ${game.seed}\nX ${Math.round(v.x)}  Y ${Math.round(v.y)}\nLAYER ${Math.round(game.layerDepth)} FT`;
+  setText($("legend"), legend);
+}
+
+function setupInput(game) {
+  const entry = $("entry");
+  const history = [];
+  let at = 0, draft = "", lastWheel = 0;
+
+  const mirror = () => {
+    const s = entry.value, i = entry.selectionStart ?? s.length;
+    setText($("before"), s.slice(0, i).toUpperCase());
+    setText($("cursor"), (s[i] || " ").toUpperCase());
+    setText($("after"), s.slice(i + 1).toUpperCase());
+  };
+  const recall = value => { entry.value = value; entry.setSelectionRange(value.length, value.length); };
+
+  const submit = raw => {
+    const input = raw.trim();
+    if (!input) return;
+    if (history[history.length - 1] !== input) history.push(input);
+    if (history.length > CONFIG.historyMax) history.shift();
+    at = history.length; draft = "";
+    addLog(game, `> ${input.toUpperCase()}`, "dim");
+    const wasMuted = game.muted;
+    for (const r of runCommand(game, input)) addLog(game, r.text, r.warn ? "warn" : "");
+    if (game.muted !== wasMuted) {
+      try { localStorage.setItem(CONFIG.muteKey, game.muted ? "1" : "0"); } catch (e) { /* storage blocked */ }
+    }
+  };
+
+  document.addEventListener("keydown", e => {
+    if (!$("small").hidden || e.isComposing) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      for (const r of runCommand(game, "PAUSE")) addLog(game, r.text);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      submit(entry.value); recall("");
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (at === history.length) draft = entry.value;
+      if (at > 0) recall(history[--at]);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (at < history.length) recall(++at === history.length ? draft : history[at]);
+    } else if (!e.metaKey && !e.ctrlKey) {
+      entry.focus();
+    }
+    mirror();
+  });
+  for (const type of ["input", "keyup", "click"]) entry.addEventListener(type, mirror);
+  document.addEventListener("selectionchange", mirror);
+  // Keep the command line focused without breaking text selection in the log.
+  document.addEventListener("mouseup", () => { if (!String(window.getSelection())) entry.focus(); });
+  window.addEventListener("focus", () => entry.focus());
+
+  $("map").addEventListener("wheel", e => {
+    e.preventDefault();
+    if (e.timeStamp - lastWheel < CONFIG.wheelStepMs || e.deltaY === 0) return;
+    lastWheel = e.timeStamp;
+    const i = CONFIG.mapScalesYd.indexOf(game.scale) + Math.sign(e.deltaY);
+    game.scale = CONFIG.mapScalesYd[Math.min(CONFIG.mapScalesYd.length - 1, Math.max(0, i))];
+  }, { passive: false });
+
+  entry.focus();
+}
+
+// Keeps the layout inside the visible viewport when an on-screen keyboard is up.
+function setupViewport() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const fit = () => {
+    const open = vv.scale === 1 && vv.height < window.innerHeight * CONFIG.keyboardOpenFraction;
+    document.body.classList.toggle("kb-open", open);
+    $("screen").style.height = vv.scale === 1 ? `${vv.height}px` : "";
+    $("log").scrollTop = $("log").scrollHeight;
+    window.scrollTo(0, 0);
+  };
+  vv.addEventListener("resize", fit);
+  fit();
+}
+
+// ==== audio ===============================================================
+// Phase 4.
+
+// ==== tests ===============================================================
+function runTests() {
+  const results = [];
+  const test = (name, fn) => {
+    try { fn(); results.push(`PASS  ${name}`); }
+    catch (e) { results.push(`FAIL  ${name}: ${e.message}`); }
+  };
+  const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+  const near = (a, b, tol, what) => assert(Math.abs(a - b) <= tol, `${what}: got ${a}, expected ${b}`);
+  const run = (game, seconds) => { for (let i = 0; i < Math.round(seconds / CONFIG.stepS); i++) step(game); };
+  const fresh = (heading = 0, speed = 10, depth = 400) => {
+    const game = createGame(1);
+    game.own = createVessel(heading, speed, depth);
+    return game;
+  };
+  const warns = (game, cmd) => runCommand(game, cmd).every(r => r.warn);
+
+  test("H322 from 000 turns left and arrives in 38/3 s at 10 kt", () => {
+    const g = fresh();
+    runCommand(g, "h 322");
+    run(g, 1);
+    near(g.own.heading, 357, 0.01, "heading after 1 s");
+    run(g, 11.6);
+    assert(g.own.turnLeft !== 0, "arrived early");
+    run(g, 0.1);
+    assert(g.own.heading === 322 && g.own.turnLeft === 0, `heading ${g.own.heading} at 12.7 s`);
+  });
+  test("H takes the shorter way across north", () => {
+    const g = fresh(350);
+    runCommand(g, "H010");
+    near(g.own.turnLeft, 20, 1e-9, "turn");
+  });
+  test("turn rate scales from 1 to 3 deg/s", () => {
+    near(turnRate(0), 1, 1e-9, "0 kt"); near(turnRate(2), 1, 1e-9, "2 kt");
+    near(turnRate(5), 2, 1e-9, "5 kt"); near(turnRate(20), 3, 1e-9, "20 kt");
+  });
+  test("P and S use the ordered heading and keep their direction mid-turn", () => {
+    const g = fresh();
+    runCommand(g, "P30");
+    near(g.own.orderedHeading, 330, 1e-9, "P30");
+    runCommand(g, "S45");
+    near(g.own.orderedHeading, 15, 1e-9, "S45");
+    near(g.own.turnLeft, 15, 1e-9, "S45 direction");
+    runCommand(g, "H090");
+    run(g, 1);                       // heading 003, turning right
+    runCommand(g, "P10");            // ordered 080, but must go left
+    assert(g.own.turnLeft < -180, `turnLeft ${g.own.turnLeft}`);
+    const h = fresh();
+    runCommand(h, "P180");
+    near(h.own.turnLeft, -180, 1e-9, "P180");
+  });
+  test("speed changes 0.4 kt/s and depth 4 ft/s", () => {
+    const g = fresh(0, 5, 400);
+    runCommand(g, "K12"); runCommand(g, "D600");
+    run(g, 10);
+    near(g.own.speed, 9, 1e-6, "speed"); near(g.own.depth, 440, 1e-6, "depth");
+    run(g, 41);
+    assert(g.own.speed === 12 && g.own.depth === 600, "did not settle on the orders");
+  });
+  test("CR holds the present heading; AS stops", () => {
+    const g = fresh();
+    runCommand(g, "H090"); run(g, 5);
+    runCommand(g, "center rudder");
+    const h = g.own.heading;
+    run(g, 5);
+    assert(h === 15 && g.own.heading === 15, `heading ${g.own.heading}`);
+    runCommand(g, "all stop"); run(g, 30);
+    assert(g.own.speed === 0, `speed ${g.own.speed}`);
+  });
+  test("bad commands are rejected and change nothing", () => {
+    const g = fresh();
+    const before = JSON.stringify(g.own);
+    for (const c of ["H22", "H0450", "H360", "P0", "S181", "K29", "K", "D99", "D1201", "D60",
+                     "X3", "Z7", "C1", "C322", "T1 045 30", "F1", "FIRE"])
+      assert(warns(g, c), `${c} was accepted`);
+    assert(JSON.stringify(g.own) === before && g.rate === 1, "state changed");
+  });
+  test("limits are accepted", () => {
+    const g = fresh();
+    for (const c of ["H000", "H359", "P180", "S1", "K0", "K28", "D100", "D1200", "X8", "Z2", "Z20"])
+      assert(!warns(g, c), `${c} was rejected`);
+  });
+  test("8x runs eight times as many steps; pause runs none", () => {
+    const g = fresh();
+    let n1 = 0, n8 = 0;
+    for (let i = 0; i < 60; i++) n1 += advance(g, 1 / 60);
+    runCommand(g, "X8");
+    for (let i = 0; i < 60; i++) n8 += advance(g, 1 / 60);
+    near(n1, 10, 1, "1x steps"); near(n8, 80, 1, "8x steps");
+    runCommand(g, "PAUSE");
+    assert(advance(g, 1) === 0, "advanced while paused");
+  });
+  test("the same seed gives the same start", () => {
+    const a = createGame(123), b = createGame(123);
+    assert(a.layerDepth === b.layerDepth && JSON.stringify(a.own) === JSON.stringify(b.own), "differs");
+    assert(a.own.depth >= 200 && a.own.depth <= 600, "start depth");
+    assert(a.layerDepth >= 300 && a.layerDepth <= 500, "layer depth");
+  });
+  test("track dots cover the last 10 minutes", () => {
+    const g = fresh();
+    run(g, 660);
+    assert(g.dots.length === 20, `${g.dots.length} dots`);
+    assert(fmtClock(gameTime(g)) === "T+00:11:00", fmtClock(gameTime(g)));
+  });
+
+  const failed = results.filter(r => r.startsWith("FAIL")).length;
+  results.push(`${failed ? "FAIL" : "PASS"}  ${results.length - failed}/${results.length} tests passed`);
+  return results;
+}
+
+// ==== boot ================================================================
+function boot() {
+  const params = new URLSearchParams(location.search);
+  const debug = params.get("debug") === "1";
+  const asked = parseInt(params.get("seed"), 10);
+  const game = createGame(Number.isFinite(asked) ? asked : Math.floor(Math.random() * 1e9));
+  try { game.muted = localStorage.getItem(CONFIG.muteKey) !== "0"; } catch (e) { /* storage blocked */ }
+
+  document.body.classList.toggle("scanlines", CONFIG.scanlines);
+  setText($("name"), CONFIG.ownName);
+  setupInput(game);
+  setupViewport();
+  let dismissed = false;
+  const checkWidth = () => { $("small").hidden = dismissed || window.innerWidth >= CONFIG.smallScreenPx; };
+  window.addEventListener("resize", checkWidth);
+  checkWidth();
+  $("continue").addEventListener("click", () => { dismissed = true; checkWidth(); $("entry").focus(); });
+
+  addLog(game, "Conn: Barracuda on patrol. Type HELP for commands.");
+
+  if (params.get("test") === "1") {
+    const results = runTests();
+    for (const r of results) console.log(r);
+    $("testout").textContent = results.join("\n");
+    $("testout").hidden = false;
+  }
+
+  let last = performance.now();
+  const frame = now => {
+    advance(game, Math.max(0, now - last) / 1000);
+    last = now;
+    renderPanels(game);
+    drawMap(game, debug);
+    requestAnimationFrame(frame);
+  };
+  renderPanels(game);
+  drawMap(game, debug);
+  requestAnimationFrame(frame);
+}
+boot();
+</script>
+</body>
+</html>
