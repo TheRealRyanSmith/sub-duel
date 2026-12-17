@@ -37,6 +37,7 @@
   }
   #mapbox { position: relative; padding: 0; min-height: 0; overflow: hidden; }
   #mapbox h2 { position: absolute; left: .8em; top: .5em; }
+  #soundLabel { position: absolute; left: .8em; bottom: .5em; color: var(--dim); text-shadow: none; }
   #legend { position: absolute; right: .8em; top: .5em; color: var(--dim); text-shadow: none; text-align: right; white-space: pre; }
   canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
   #side { display: flex; flex-direction: column; gap: .6em; min-height: 0; overflow: hidden; }
@@ -98,6 +99,7 @@
     <canvas id="map" aria-label="Map"></canvas>
     <h2>PLOT</h2>
     <div id="legend"></div>
+    <div id="soundLabel">SOUND: OFF</div>
   </section>
 
   <div id="side">
@@ -132,6 +134,7 @@
   <p>You command the submarine Barracuda in open ocean. Another boat is out there, and all you can do is listen. Work out where it is from its bearings, change course to pin down its range, then sink it with a torpedo.</p>
   <div class="dim">SEED <span id="seed"></span></div>
   <div>Type START or press Enter. CMD lists the commands.</div>
+  <div class="dim">Type MUTE to turn sound on or off.</div>
   <div class="prompt">&gt; <span data-echo></span>_</div>
   <div class="warn" data-note></div>
 </div>
@@ -251,6 +254,31 @@ const CONFIG = {
     turnEveryS: [300, 600],
   },
 
+  ai: {
+    decideS: 2,
+    reactS: [5, 15],              // delay before acting on a new weapon sound
+    fireConfidence: 38,           // tuned so the AI wins about 40% of decided rounds
+    fireRangeYd: 9000,
+    refireS: 90,
+    attackHoldS: 60,
+    attackTurnDeg: 90,
+    attackKt: 8,
+    evadeKt: 25,
+    evadeHoldS: 180,
+    evadeQuietS: 60,
+    layerMarginFt: 150,
+    holdLostS: 240,               // keep working a lost contact this long
+    trackKt: [5, 8],
+    trackLegS: [120, 240],
+    trackOffsetDeg: 45,
+    closeToYd: 4000,
+    rangeKnownConf: 50,
+    patrolKt: [6, 10],
+    patrolLegS: [180, 360],
+    patrolHomeYd: 4000,
+    depthChangeChance: 0.3,
+  },
+  audio: { volume: 0.12, pingEveryMs: 1500, pingFreshS: 6 },
   torpedoStock: Infinity,       // reloads available beyond the loaded tubes
   torpedo: {
     tubes: 2,
@@ -319,21 +347,24 @@ const fmtClock = s => {
 };
 
 // ==== sim core (fixed step) ===============================================
-function createGame(seed) {
+function createGame(seed, mode = "ai") {
   const rng = makeRng(seed);
   const heading = Math.floor(rng() * 360);
   const depth = Math.round(between(rng, CONFIG.startDepthFt) / 10) * 10;
   const layerDepth = between(rng, CONFIG.layerDepthFt);
   // Separate streams, so one system's draws never shift another's.
   const stream = n => makeRng((seed ^ Math.imul(n, 0x9E3779B1)) >>> 0);
+  const target = createTarget(stream(1));
   return {
-    seed, rng,
+    seed, rng, mode,
     tick: 0, acc: 0, rate: 1, paused: false, muted: true,
     scale: CONFIG.mapScaleDefaultYd,
     layerDepth,
     own: createVessel(heading, CONFIG.startSpeedKt, depth),
     dots: [],
-    target: createTarget(stream(1)),
+    target,                     // the opponent's true state
+    ai: mode === "ai" ? createAi(stream(5), target.vessel) : null,
+    aiEars: stream(6),
     sonarRng: stream(2),
     plot: createPlot(stream(3)),
     events: [],                 // crew lines waiting for the UI
@@ -367,7 +398,8 @@ function endRound(game, result) {
 function step(game) {
   if (game.over) return;
   stepVessel(game.own, CONFIG.stepS);
-  if (game.target) stepTarget(game.target, CONFIG.stepS);
+  if (game.ai) stepVessel(game.target.vessel, CONFIG.stepS);
+  else if (game.target) stepTarget(game.target, CONFIG.stepS);
   game.tick += 1;
   stepTubes(game, CONFIG.stepS);
   stepTorpedoes(game, CONFIG.stepS);
@@ -376,6 +408,7 @@ function step(game) {
     sonarCheck(game);
     recordTracks(game);
   }
+  if (game.ai && game.tick % Math.round(CONFIG.ai.decideS / CONFIG.stepS) === 0) runAi(game);
   if (game.tick % Math.round(CONFIG.trackDotIntervalS / CONFIG.stepS) === 0) {
     game.dots.push([game.own.x, game.own.y]);
     if (game.dots.length > CONFIG.trackDotKeepS / CONFIG.trackDotIntervalS) game.dots.shift();
@@ -512,7 +545,12 @@ function sonarCheck(game) {
   for (const e of updatePlot(game.plot, game.own, readings, gameTime(game)))
     game.events.push({ time: gameTime(game), ...e });
   for (const t of game.torpedoes)
-    if (!t.dead && t.owner !== "own") hearWeapon(game, t, t.on ? "ping" : "quiet");
+    if (!t.dead) hearWeapon(game, t, t.on ? "ping" : "quiet");
+  if (game.ai) {
+    const r = listen(game.target.vessel, game.own, "S1", game.layerDepth,
+                     CONFIG.sonar.aiHearingDb, game.aiEars, gameTime(game));
+    if (r) game.ai.readings.push(r);
+  }
 }
 
 // ==== tracker =============================================================
@@ -653,7 +691,7 @@ function bearingDrift(c) {            // degrees per minute, least squares
 // Runs once per sonar check. Returns the operator's lines.
 function updatePlot(plot, own, readings, time) {
   const C = CONFIG.contacts, lines = [];
-  const say = text => lines.push({ text });
+  const say = (text, sound) => lines.push({ text, sound });
 
   for (const c of plot.contacts) predictFilter(c.filter, time);
 
@@ -672,7 +710,7 @@ function updatePlot(plot, own, readings, time) {
         mark: null,             // reference point for "recommend new leg"
       };
       plot.contacts.push(c);
-      say(`Conn, sonar. New contact bearing ${fmtHeading(r.bearing)}, designate C${c.number}.`);
+      say(`Conn, sonar. New contact bearing ${fmtHeading(r.bearing)}, designate C${c.number}.`, "blip");
     } else {
       updateFilter(c.filter, r);
       if (regained) {
@@ -754,24 +792,27 @@ function createTubes() {
 }
 
 // One tube reloads at a time, in the order they were fired.
-function startReload(game) {
-  if (game.stock <= 0 || game.tubes.some(t => t.state === "reloading")) return;
-  const next = game.tubes.filter(t => t.state === "empty").sort((a, b) => a.firedAt - b.firedAt)[0];
+function startReload(rack) {          // the game (player) or the AI
+  if (rack.stock <= 0 || rack.tubes.some(t => t.state === "reloading")) return;
+  const next = rack.tubes.filter(t => t.state === "empty").sort((a, b) => a.firedAt - b.firedAt)[0];
   if (!next) return;
   next.state = "reloading";
   next.left = CONFIG.torpedo.reloadS;
-  game.stock -= 1;
+  rack.stock -= 1;
 }
 
 function stepTubes(game, dt) {
-  game.tubes.forEach((tube, i) => {
-    if (tube.state !== "reloading") return;
-    tube.left -= dt;
-    if (tube.left > 1e-6) return;
-    tube.state = "loaded";
-    game.events.push({ time: gameTime(game), text: `Weapons: tube ${i + 1} reloaded.` });
-  });
-  startReload(game);
+  for (const rack of game.ai ? [game, game.ai] : [game]) {
+    rack.tubes.forEach((tube, i) => {
+      if (tube.state !== "reloading") return;
+      tube.left -= dt;
+      if (tube.left > 1e-6) return;
+      tube.state = "loaded";
+      if (rack === game)
+        game.events.push({ time: gameTime(game), text: `Weapons: tube ${i + 1} reloaded.`, sound: "click" });
+    });
+    startReload(rack);
+  }
 }
 
 // Launches along the firer's present heading. Returns the torpedo.
@@ -785,16 +826,17 @@ function launchTorpedo(game, owner, unit, preset) {
   game.torpedoes.push(t);
   game.fired[owner] += 1;
   if (owner === "own") t.w = game.plot.nextW++;
-  else hearWeapon(game, t, "launch");
+  hearWeapon(game, t, "launch");
   return t;
 }
 
-function fireTube(game, index) {
-  const tube = game.tubes[index];
+function fireTube(game, index, owner = "own") {
+  const rack = owner === "own" ? game : game.ai;
+  const tube = rack.tubes[index];
   tube.state = "empty";
   tube.firedAt = game.tick;
-  const t = launchTorpedo(game, "own", index + 1, tube.preset);
-  startReload(game);
+  const t = launchTorpedo(game, owner, index + 1, tube.preset);
+  startReload(rack);
   return t;
 }
 
@@ -848,13 +890,24 @@ function stepTorpedoes(game, dt) {
   }
 }
 
-// What the player hears of somebody else's torpedo: a rough bearing only.
+// Each side hears only the other's torpedoes, as a rough bearing.
 function hearWeapon(game, t, kind) {
   const S = CONFIG.weaponSound[kind];
-  if (rangeTo(game.own, t) > S.rangeYd) return;
-  const bearing = norm360(bearingTo(game.own, t) + S.sigmaDeg * gauss(game.weaponRng));
-  for (const e of noteWeapon(game.plot, t.id, kind, bearing, gameTime(game)))
-    game.events.push({ time: gameTime(game), ...e });
+  const forPlayer = t.owner !== "own";
+  if (!forPlayer && !game.ai) return;
+  const ear = forPlayer ? game.own : game.target.vessel;
+  if (rangeTo(ear, t) > S.rangeYd) return;
+  const rng = forPlayer ? game.weaponRng : game.aiEars;
+  const bearing = norm360(bearingTo(ear, t) + S.sigmaDeg * gauss(rng));
+  const time = gameTime(game);
+  if (!forPlayer) { game.ai.sounds.push({ kind, bearing, time }); return; }
+  const lines = noteWeapon(game.plot, t.id, kind, bearing, time);
+  for (const e of lines) game.events.push({ time, sound: "alert", ...e });
+  if (lines.length && game.rate > 1) {
+    game.rate = 1;
+    game.acc = 0;
+    game.events.push({ time, text: "Conn: torpedo warning. Time compression 1×.", warn: true });
+  }
 }
 
 // Heading and seeker delay to meet the estimate. Uses the estimate only.
@@ -877,7 +930,126 @@ function intercept(contact) {
 }
 
 // ==== AI ==================================================================
-// Phase 4.
+// Fairness: everything here works from the "senses" object and the AI's own
+// memory. It is handed nothing else about the world.
+function createAi(rng, vessel) {
+  return {
+    rng, plot: createPlot(rng), tubes: createTubes(), stock: CONFIG.torpedoStock,
+    readings: [], sounds: [], pending: [],   // sounds waiting out the reaction delay
+    state: "PATROL", since: 0, home: { x: vessel.x, y: vessel.y },
+    legEnd: 0, side: 1, lastShot: -Infinity, shot: null,
+    threat: null, lastThreat: -Infinity, lastPing: -Infinity, heardAt: 0,
+  };
+}
+
+const otherSideOfLayer = (depth, layer) => Math.max(CONFIG.depthMinFt, Math.min(CONFIG.depthMaxFt,
+  Math.round(depth >= layer ? layer - CONFIG.ai.layerMarginFt : layer + CONFIG.ai.layerMarginFt)));
+
+// senses: { time, self, layerDepth, readings, sounds, torpedoRunning }
+// Returns orders: { heading, speed, depth, fire, log } (all optional).
+function aiThink(ai, senses) {
+  const A = CONFIG.ai, now = senses.time, self = senses.self, orders = {};
+  if (senses.readings.length || now - ai.heardAt >= CONFIG.sonar.intervalS) {
+    updatePlot(ai.plot, self, senses.readings, now);
+    ai.heardAt = now;
+  }
+  const contact = ai.plot.contacts.filter(c => c.est && (!c.lost || now - c.lostAt < A.holdLostS)).pop() || null;
+
+  for (const s of senses.sounds)
+    if (s.kind === "launch" || s.kind === "ping") ai.pending.push({ ...s, actAt: s.time + between(ai.rng, A.reactS) });
+  const due = ai.pending.filter(s => s.actAt <= now);
+  ai.pending = ai.pending.filter(s => s.actAt > now);
+  for (const s of due) {
+    ai.threat = s.bearing;
+    ai.lastThreat = now;
+    if (s.kind === "ping") ai.lastPing = now;
+  }
+
+  const go = state => {
+    if (state === ai.state) return;
+    orders.log = `AI: ${ai.state} → ${state}${contact ? `, conf ${contact.est.confidence}%` : ""}`;
+    ai.state = state;
+    ai.since = now;
+    ai.legEnd = 0;
+  };
+
+  if (due.length) {                                   // EVADE outranks everything
+    if (ai.state !== "EVADE") {
+      go("EVADE");
+      orders.depth = otherSideOfLayer(self.depth, senses.layerDepth);
+    }
+    orders.heading = norm360(Math.round(ai.threat + 180));
+    orders.speed = A.evadeKt;
+    return orders;
+  }
+  if (ai.state === "EVADE") {
+    const quiet = ai.lastPing > ai.since - 1 && now - ai.lastPing >= A.evadeQuietS;
+    if (!quiet && now - ai.lastThreat < A.evadeHoldS) return orders;
+    go(contact ? "TRACK" : "PATROL");
+  }
+
+  const ready = now - ai.lastShot >= A.refireS || !senses.torpedoRunning;
+  const tube = senses.tubes.findIndex(t => t.state === "loaded");
+  if (contact && !contact.lost && ready && tube >= 0 && contact.count > 1 &&
+      contact.est.confidence >= A.fireConfidence && contact.est.rangeMed <= A.fireRangeYd) {
+    go("ATTACK");
+    orders.fire = { tube, preset: intercept(contact) };
+    ai.lastShot = now;
+    const away = shortestTurn(contact.bearing, self.heading) >= 0 ? 1 : -1;
+    orders.heading = norm360(Math.round(contact.bearing + away * A.attackTurnDeg));
+    orders.speed = A.attackKt;
+    return orders;
+  }
+  if (ai.state === "ATTACK" && now - ai.since < A.attackHoldS) return orders;
+
+  if (contact) {
+    go("TRACK");
+    if (now >= ai.legEnd) {
+      const e = contact.est;
+      let offset = A.trackOffsetDeg;
+      if (e.confidence >= A.rangeKnownConf) offset = e.rangeMed > A.closeToYd ? 40 : 90;
+      ai.side = -ai.side;
+      ai.legEnd = now + between(ai.rng, A.trackLegS);
+      orders.heading = norm360(Math.round(contact.bearing + ai.side * offset));
+      orders.speed = Math.round(between(ai.rng, A.trackKt));
+    }
+    return orders;
+  }
+
+  go("PATROL");
+  if (now >= ai.legEnd) {
+    ai.legEnd = now + between(ai.rng, A.patrolLegS);
+    const home = rangeTo(self, ai.home) > A.patrolHomeYd;
+    orders.heading = Math.round(home ? bearingTo(self, ai.home) + between(ai.rng, [-45, 45]) : ai.rng() * 360);
+    orders.heading = norm360(orders.heading);
+    orders.speed = Math.round(between(ai.rng, A.patrolKt));
+    if (ai.rng() < A.depthChangeChance) orders.depth = otherSideOfLayer(self.depth, senses.layerDepth);
+  }
+  return orders;
+}
+
+// The sim's side of the interface: builds the senses, then carries out orders.
+function runAi(game) {
+  const ai = game.ai, v = game.target.vessel;
+  const senses = {
+    time: gameTime(game),
+    self: { x: v.x, y: v.y, heading: v.heading, speed: v.speed, depth: v.depth },
+    layerDepth: game.layerDepth,
+    readings: ai.readings.splice(0),
+    sounds: ai.sounds.splice(0),
+    tubes: ai.tubes.map(t => ({ state: t.state })),
+    torpedoRunning: game.torpedoes.some(t => t.owner === "target" && !t.dead),
+  };
+  const orders = aiThink(ai, senses);
+  if (orders.heading !== undefined) orderHeading(v, orders.heading);
+  if (orders.speed !== undefined) v.orderedSpeed = orders.speed;
+  if (orders.depth !== undefined) v.orderedDepth = orders.depth;
+  if (orders.fire) {
+    ai.tubes[orders.fire.tube].preset = orders.fire.preset;
+    fireTube(game, orders.fire.tube, "target");
+  }
+  if (orders.log) game.events.push({ time: gameTime(game), text: orders.log, debug: true });
+}
 
 // ==== command parser ======================================================
 const COMMANDS = [
@@ -1015,7 +1187,7 @@ function runCommand(game, input) {
   }
   if (cmd === "MUTE") {
     game.muted = !game.muted;
-    return ok(game.muted ? "Conn: sound off." : "Conn: sound on. (No sounds yet.)");
+    return ok(game.muted ? "Conn: sound off." : "Conn: sound on.");
   }
   if (listing) return [{ open: "commands" }];
   if ((m = cmd.match(/^C(\d+)$/))) {
@@ -1058,6 +1230,7 @@ function renderPanels(game) {
   setText($("rate"), game.paused ? `${game.rate}× · PAUSED` : `${game.rate}×`);
   renderContacts(game);
   renderWeapons(game);
+  setText($("soundLabel"), game.muted ? "SOUND: OFF" : "SOUND: ON");
 }
 
 function renderWeapons(game) {
@@ -1272,6 +1445,7 @@ function drawMap(game, debug) {
   let legend = `SCALE ${game.scale / 1000}K YD · NORTH UP`;
   if (debug) {
     legend += `\nSEED ${game.seed}\nX ${Math.round(v.x)}  Y ${Math.round(v.y)}\nLAYER ${Math.round(game.layerDepth)} FT`;
+    if (game.ai) legend += `\nAI ${game.ai.state}`;
     const t = game.target && game.target.vessel;
     if (t) legend += `\nTGT ${Math.round(rangeTo(v, t))} YD  BRG ${fmtHeading(bearingTo(v, t))}` +
       `\nCRS ${fmtHeading(t.heading)}  ${t.speed.toFixed(1)} KT  ${Math.round(t.depth)} FT`;
@@ -1364,7 +1538,7 @@ function setupInput(game) {
   };
   $("commands").addEventListener("click", closeCommands);
   const newRound = () => {
-    Object.assign(game, createGame(Math.floor(Math.random() * 1e9)), { muted: game.muted });
+    Object.assign(game, createGame(Math.floor(Math.random() * 1e9), game.mode), { muted: game.muted });
     $("log").textContent = "";
     addLog(game, "Conn: Barracuda on patrol. Type CMD for commands.");
   };
@@ -1402,11 +1576,13 @@ function setupInput(game) {
     const wasMuted = game.muted;
     show(runCommand(game, input));
     if (game.muted !== wasMuted) {
+      if (!game.muted) { audio.wake(); audio.play("blip"); }   // confirm sound works
       try { localStorage.setItem(CONFIG.muteKey, game.muted ? "1" : "0"); } catch (e) { /* storage blocked */ }
     }
   };
 
   document.addEventListener("keydown", e => {
+    if (!game.muted) audio.wake();          // browsers need a user gesture first
     if (!$("small").hidden || e.isComposing) return;
     if (!$("commands").hidden) {
       e.preventDefault();
@@ -1464,7 +1640,33 @@ function setupViewport() {
 }
 
 // ==== audio ===============================================================
-// Phase 4.
+// All sounds are synthesized; there are no audio files.
+const audio = {
+  ctx: null,
+  wake() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!this.ctx) this.ctx = new Ctx();
+    if (this.ctx.state === "suspended") this.ctx.resume();
+  },
+  tone(freq, start, length, type = "sine") {
+    const c = this.ctx, o = c.createOscillator(), g = c.createGain(), t = c.currentTime + start;
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(CONFIG.audio.volume, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + length);
+    o.connect(g).connect(c.destination);
+    o.start(t);
+    o.stop(t + length);
+  },
+  play(name) {
+    if (!this.ctx) return;
+    if (name === "blip") this.tone(660, 0, 0.12);
+    if (name === "ping") this.tone(1400, 0, 0.5);
+    if (name === "click") this.tone(180, 0, 0.04, "square");
+    if (name === "alert") { this.tone(880, 0, 0.18, "square"); this.tone(587, 0.2, 0.25, "square"); }
+  },
+};
 
 // ==== tests ===============================================================
 // The spec's tracker scenario. Detection is bypassed: a bearing arrives every
@@ -1650,6 +1852,7 @@ function runTests() {
   const duel = (heading = 0, speed = 10) => {
     const g = fresh(heading, speed);
     g.target = null;
+    g.ai = null;
     return g;
   };
   const sitting = (g, x, y, course = 0, speed = 0) => {
@@ -1736,6 +1939,58 @@ function runTests() {
     runCommand(t, ""); assert(t.screen === "play", "Enter did not start");
   });
 
+  test("AI code is handed senses only and never names the true state", () => {
+    const source = [createAi, aiThink, otherSideOfLayer].map(String).join("\n");
+    const banned = source.match(/\b(game|target|torpedoes|vesselsOf|currentGame|window)\b|\.own\b/);
+    assert(!banned, `AI source mentions ${banned && banned[0]}`);
+    const g = createGame(9);
+    let seen = null;
+    const real = aiThink;
+    aiThink = (ai, senses) => { seen = senses; return real(ai, senses); };
+    try { run(g, 10); } finally { aiThink = real; }
+    assert(Object.keys(seen).sort().join() === "layerDepth,readings,self,sounds,time,torpedoRunning,tubes",
+           Object.keys(seen).join());
+    for (const r of seen.readings)
+      assert(Object.keys(r).sort().join() === "bearing,from,sigma,sourceId,time", "reading carries more");
+  });
+  test("AI evades a launch after a delay, turning away and crossing the layer", () => {
+    const ai = createAi(makeRng(4), { x: 0, y: 0 });
+    const at = (time, sounds) => aiThink(ai, { time, self: { x: 0, y: 0, heading: 0, speed: 6, depth: 200 },
+      layerDepth: 400, readings: [], sounds, tubes: [], torpedoRunning: false });
+    at(2, [{ kind: "launch", bearing: 90, time: 2 }]);
+    assert(ai.state === "PATROL", "reacted instantly");
+    const orders = at(18, []);
+    assert(ai.state === "EVADE" && orders.heading === 270 && orders.speed === 25, JSON.stringify(orders));
+    assert(orders.depth > 400, "did not cross the layer");
+    at(199, []);
+    assert(ai.state === "PATROL", `still ${ai.state}`);
+  });
+  test("AI fires only on a confident, close estimate", () => {
+    const tubes = [{ state: "loaded" }];
+    const think = confidence => {
+      const ai = createAi(makeRng(4), { x: 0, y: 0 });
+      ai.heardAt = 100;
+      ai.plot.contacts.push({ number: 1, lost: false, count: 50, bearing: 0,
+        est: { confidence, rangeLo: 4000, rangeMed: 5000, rangeHi: 6000, course: 90, speed: 6 } });
+      return aiThink(ai, { time: 101, self: { x: 0, y: 0, heading: 0, speed: 6, depth: 200 },
+        layerDepth: 400, readings: [], sounds: [], tubes, torpedoRunning: false });
+    };
+    assert(!think(CONFIG.ai.fireConfidence - 1).fire, "fired early");
+    assert(think(CONFIG.ai.fireConfidence).fire, "did not fire");
+  });
+  test("a torpedo warning drops time compression to 1x", () => {
+    const g = duel();
+    g.rate = 8;
+    hearWeapon(g, { id: "E1", owner: "target", x: 0, y: 5000 }, "launch");
+    assert(g.rate === 1 && g.events.some(e => /compression 1/.test(e.text)), `rate ${g.rate}`);
+  });
+  test("?target=scripted gives a harmless target", () => {
+    const g = createGame(3, "scripted");
+    assert(g.ai === null && g.target, "has an AI");
+    run(g, 900);
+    assert(g.fired.target === 0 && !g.over, "it fired");
+  });
+
   const failed = results.filter(r => r.startsWith("FAIL")).length;
   results.push(`${failed ? "FAIL" : "PASS"}  ${results.length - failed}/${results.length} tests passed`);
   return results;
@@ -1746,7 +2001,8 @@ function boot() {
   const params = new URLSearchParams(location.search);
   const debug = params.get("debug") === "1";
   const asked = parseInt(params.get("seed"), 10);
-  const game = createGame(Number.isFinite(asked) ? asked : Math.floor(Math.random() * 1e9));
+  const mode = params.get("target") === "scripted" ? "scripted" : "ai";
+  const game = createGame(Number.isFinite(asked) ? asked : Math.floor(Math.random() * 1e9), mode);
   if (debug) window.game = game;
   game.screen = "title";
   try { game.muted = localStorage.getItem(CONFIG.muteKey) !== "0"; } catch (e) { /* storage blocked */ }
@@ -1770,11 +2026,21 @@ function boot() {
     $("testout").hidden = false;
   }
 
-  let last = performance.now();
+  let last = performance.now(), lastPing = 0;
   const frame = now => {
     advance(game, Math.max(0, now - last) / 1000);
     last = now;
-    for (const ev of game.events.splice(0)) addLog(game, ev.text, ev.warn ? "warn" : "", ev.time);
+    for (const ev of game.events.splice(0)) {
+      if (ev.debug && !debug) continue;
+      addLog(game, ev.text, ev.debug ? "dim" : ev.warn ? "warn" : "", ev.time);
+      if (ev.sound && !game.muted) audio.play(ev.sound);
+    }
+    // ping while a hostile seeker can be heard
+    const pinging = game.plot.weapons.some(w => w.kind === "ping" && gameTime(game) - w.time <= CONFIG.audio.pingFreshS);
+    if (pinging && !game.muted && !game.paused && game.screen === "play" && now - lastPing >= CONFIG.audio.pingEveryMs) {
+      audio.play("ping");
+      lastPing = now;
+    }
     renderPanels(game);
     drawMap(game, debug);
     renderScreens(game);

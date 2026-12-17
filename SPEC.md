@@ -198,7 +198,7 @@ Look:
 - A subtle CRT feel with a slight text glow. Faint scanlines can be turned off in CONFIG and are off when `prefers-reduced-motion` is set.
 - Crew lines use short naval phrasing ("Conn, sonar…", "Helm, aye…"), with no jokes and no real-world navies, ships or places.
 
-Sound is synthesized with Web Audio (no audio files) and muted by default. `MUTE` toggles it, and the choice is saved in localStorage (wrapped in try/catch).
+Sound is synthesized with Web Audio (no audio files) and muted by default. The lower left of the map shows `SOUND: OFF` or `SOUND: ON`, and the title screen says that `MUTE` toggles it. `MUTE` toggles it, plays a short blip when turning sound on (so the player can confirm it works), and the choice is saved in localStorage (wrapped in try/catch).
 
 - A soft blip for a new contact.
 - A repeating ping while any torpedo seeker the player can hear is active.
@@ -241,11 +241,15 @@ The AI uses the same submarine stats, sonar model (with the 3 dB hearing penalty
 States, in priority order (higher overrides lower):
 
 1. EVADE, when it hears a launch transient or seeker pings: turn to put the threat bearing astern, speed up to 25 kt and cross the layer. Hold this for 3 min, or until no pings have been heard for 60 s. Then go back to TRACK if it still holds a contact, otherwise PATROL.
-2. ATTACK, when confidence is 70% or more and estimated range is 8,000 yd or less: preset and fire one torpedo using the same intercept helper, then turn 90° away and slow to 8 kt. It doesn't fire again for 90 s or until the first torpedo ends its run.
-3. TRACK, while it holds a contact: slow to 5–8 kt and run 2–4 min legs about 60° either side of the contact bearing to build its estimate. Close to about 6,000 yd once range is known.
+2. ATTACK, when confidence is 38% or more and estimated range is 9,000 yd or less (tuned for the win rate below): preset and fire one torpedo using the same intercept helper, then turn 90° away and slow to 8 kt. It doesn't fire again for 90 s or until the first torpedo ends its run.
+3. TRACK, while it holds a contact (including one lost for up to 4 min): slow to 5–8 kt and run 2–4 min legs about 45° either side of the contact bearing to build its estimate. Close to about 4,000 yd once range is known.
 4. PATROL: 6–10 kt with a new random leg every 3–6 min, biased back toward the AI's start position, sometimes changing depth across the layer.
 
-The AI should feel fair, not perfect: it never fires on its first reading. In debug mode, log each state change ("AI: TRACK → ATTACK, conf 72%").
+The AI should feel fair, not perfect: it never fires on its first reading. For now it is deliberately a little underpowered: against a competent player it wins about 40% of decided rounds.
+
+`?target=scripted` replaces the AI with a harmless scripted target for practice.
+
+When the player hears a launch transient or a hostile torpedo, time compression drops to 1× and the log says so. In debug mode, log each state change ("AI: TRACK → ATTACK, conf 52%").
 
 ## Round flow
 
